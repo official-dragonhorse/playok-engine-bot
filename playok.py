@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import signal
+import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from playwright.sync_api import sync_playwright
 
@@ -28,6 +31,7 @@ READ_JS = r"""
   var ttl = document.querySelector('.ttlcont');
   out.title = ttl ? ttl.innerText.trim() : '';
   out.hasTable = /table\s*#\d+/.test(out.title);
+  out.app = !!document.querySelector('#appcont');
   if (!bcont || !bcont.clientWidth) return JSON.stringify(out);
   var W=bcont.clientWidth, H=bcont.clientHeight;
   var cell=Math.min(0.92*W/8, 0.9*H/8), gx=Math.floor((W-8*cell)/2), gy=Math.floor((H-8*cell)/2);
@@ -130,6 +134,78 @@ ROOM_JS = r"""
 """
 
 
+def _process_table() -> Dict[int, Tuple[int, str]]:
+    """pid -> (ppid, cmdline) for every visible process."""
+    entries: Dict[int, Tuple[int, str]] = {}
+    if os.path.isdir("/proc"):
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open("/proc/%s/stat" % name, "rb") as fh:
+                        raw = fh.read().decode("utf-8", "replace")
+                    rest = raw[raw.rfind(")") + 2:].split()
+                    ppid = int(rest[1])
+                    with open("/proc/%s/cmdline" % name, "rb") as fh:
+                        cmd = (fh.read().decode("utf-8", "replace")
+                               .replace("\0", " ").strip())
+                    entries[int(name)] = (ppid, cmd)
+                except Exception:
+                    continue
+            return entries
+        except Exception:
+            pass
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,command="],
+                             capture_output=True, text=True, timeout=8).stdout
+    except Exception:
+        return entries
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        entries[int(parts[0])] = (int(parts[1]),
+                                  parts[2] if len(parts) > 2 else "")
+    return entries
+
+
+def kill_browser_processes(exclude: Tuple[str, ...] = ()) -> int:
+    """SIGKILL the Chromium / Playwright-driver processes below this process.
+
+    Called by the bot's watchdog when a Playwright call hangs: killing the
+    browser makes the pending call fail immediately, so the main loop can
+    reconnect with a fresh browser and page.  UCI engine processes are left
+    alone.
+    """
+    me = os.getpid()
+    table = _process_table()
+    kids: Dict[int, List[int]] = {}
+    for pid, (ppid, _cmd) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    desc: List[int] = []
+    stack = list(kids.get(me, []))
+    while stack:
+        pid = stack.pop()
+        desc.append(pid)
+        stack.extend(kids.get(pid, []))
+    tokens = ("chrom", "headless_shell", "playwright", "run-driver")
+    ex = [e.lower() for e in exclude if e]
+    killed = 0
+    for pid in desc:
+        cmd = (table.get(pid, (0, ""))[1] or "").lower()
+        if not cmd or not any(t in cmd for t in tokens):
+            continue
+        if any(e in cmd for e in ex):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except Exception:
+            pass
+    return killed
+
+
 class LoginError(RuntimeError):
     """Raised when the PlayOK account login fails (fatal, do not retry)."""
 
@@ -144,9 +220,21 @@ class PlayOKSession:
         self.game = None
         self.table_id = str(cfg.table_id)
         self.allow_create = bool(getattr(cfg, "create_table_if_missing", False))
+        # Optional callable set by the bot: called while we wait in polling
+        # loops so the stall watchdog knows we are still making progress.
+        self.keepalive = None
+
+    def _beat(self):
+        cb = self.keepalive
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     # ── lifecycle ────────────────────────────────────────────────────
     def start(self):
+        self._beat()
         self._pw = sync_playwright().start()
         kwargs = {"headless": bool(self.cfg.headless)}
         exe = (self.cfg.browser_executable or "").strip()
@@ -160,6 +248,8 @@ class PlayOKSession:
             viewport={"width": int(self.cfg.viewport_width),
                       "height": int(self.cfg.viewport_height)},
             user_agent=UA, locale="en-US")
+        self.ctx.set_default_timeout(6000)
+        self._beat()
         self._enter_room()
         self.open_table(self.table_id, allow_create=self.allow_create)
 
@@ -192,6 +282,7 @@ class PlayOKSession:
     def _wait_room_ready(self, timeout: float = 40.0) -> bool:
         end = time.time() + timeout
         while time.time() < end:
+            self._beat()
             if self._room_ready():
                 return True
             time.sleep(0.5)
@@ -231,7 +322,8 @@ class PlayOKSession:
             ])
         except Exception:
             pass
-        page.goto(URL, timeout=60000)
+        page.goto(URL, timeout=45000)
+        self._beat()
         page.wait_for_selector("input[name='username']", state="attached",
                                timeout=40000)
         if not page.locator("input[name='username']").first.is_visible():
@@ -271,7 +363,8 @@ class PlayOKSession:
         # Logged in, but the page is a lobby: load the room page (the session
         # cookie is in this browser context, so the server recognises us).
         try:
-            page.goto(URL, timeout=60000)
+            page.goto(URL, timeout=45000)
+            self._beat()
             if self._wait_room_ready(30):
                 log.info("room ready (logged in as %s)", self.cfg.username)
                 return
@@ -311,7 +404,8 @@ class PlayOKSession:
                 {"name": "kbeta", "value": "mk", "domain": ".playok.com", "path": "/"},
             ])
             self.game = self.ctx.new_page()
-            self.game.goto(URL, timeout=60000)
+            self.game.goto(URL, timeout=45000)
+            self._beat()
             if self._wait_room_ready(35):
                 log.info("room ready (guest)")
                 time.sleep(0.8)
@@ -325,7 +419,8 @@ class PlayOKSession:
         log.info("entering PlayOK as guest (GUEST button)")
         try:
             page = self.ctx.new_page()
-            page.goto(URL, timeout=60000)
+            page.goto(URL, timeout=45000)
+            self._beat()
             page.wait_for_selector("text=GUEST", timeout=40000)
             with self.ctx.expect_page(timeout=20000) as info:
                 page.locator("button:has-text('GUEST'), a:has-text('GUEST')").first.click()
@@ -369,6 +464,7 @@ class PlayOKSession:
             if res in ("switched", "already"):
                 end = time.time() + 4
                 while time.time() < end:
+                    self._beat()
                     if str(self.room_info().get("room") or "") == str(room):
                         return True
                     time.sleep(0.3)
@@ -399,6 +495,7 @@ class PlayOKSession:
             return None
         end = time.time() + 5
         while time.time() < end:
+            self._beat()
             try:
                 h = (self.game.evaluate("location.hash") or "").lstrip("#")
             except Exception:
@@ -417,6 +514,7 @@ class PlayOKSession:
         end = time.time() + 45
         info = {}
         while time.time() < end:
+            self._beat()
             info = self.room_info()
             if info.get("room"):
                 break
@@ -448,6 +546,7 @@ class PlayOKSession:
                 log.debug("hash set failed: %s", e)
             end = time.time() + 2.5
             while time.time() < end:
+                self._beat()
                 st = self.read_state()
                 if st.get("hasTable") and f"#{self.table_id}" in (st.get("title") or ""):
                     log.info("at table: %s", st.get("title"))
@@ -464,6 +563,7 @@ class PlayOKSession:
                             "#%s in room %s instead", self.table_id, new_id, room)
                 end = time.time() + 5
                 while time.time() < end:
+                    self._beat()
                     st = self.read_state()
                     if st.get("hasTable") and f"#{new_id}" in (st.get("title") or ""):
                         self.table_id = new_id
@@ -520,6 +620,22 @@ class PlayOKSession:
         time.sleep(1.2)
         return int(choice["i"]) if choice.get("i") is not None else 0
 
+    def reload(self) -> bool:
+        """Reload the page (fresh WebSocket) and go back to the table."""
+        log.info("reloading the PlayOK page…")
+        self._beat()
+        try:
+            self.game.goto(URL, timeout=45000)
+        except Exception as e:
+            log.warning("page reload failed: %s", e)
+            return False
+        self._beat()
+        if not self._wait_room_ready(40):
+            log.warning("room not ready after reload: %s", self._page_summary())
+            return False
+        time.sleep(0.8)
+        return self.open_table(self.table_id, allow_create=self.allow_create)
+
     def press_start(self, state: Dict[str, Any]) -> bool:
         st = state.get("start")
         if not st:
@@ -544,10 +660,10 @@ class PlayOKSession:
         text = text[:240]
         try:
             inp = self.game.locator(".tcrdcont input[type=text]").first
-            inp.wait_for(state="visible", timeout=3000)
-            inp.click()
-            inp.fill(text)
-            inp.press("Enter")
+            inp.wait_for(state="visible", timeout=2500)
+            inp.click(timeout=2000)
+            inp.fill(text, timeout=2000)
+            inp.press("Enter", timeout=2000)
             log.info("chat → %s", text[:120])
             return True
         except Exception as e:

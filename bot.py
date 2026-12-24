@@ -12,19 +12,21 @@ Vantroot PlayOK Makruk bot.
 from __future__ import annotations
 
 import logging
+import os
 import queue
+import random
 import re
 import sys
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from chat_ai import (GameContext, build_user_content, call_deepseek,
                      classify, describe_pv, fmt_eval, is_thai, score_to_white)
 from config import load_config
 from engine import Analysis, Engine, ensure_engine
 from makruk_state import (MakrukBoard, algebraic_to_square, square_to_algebraic)
-from playok import LoginError, PlayOKSession
+from playok import LoginError, PlayOKSession, kill_browser_processes
 
 log = logging.getLogger("bot")
 
@@ -88,6 +90,28 @@ def describe_diff(old: MakrukBoard, new: MakrukBoard) -> Optional[str]:
     return None
 
 
+def _diff_mover(old: MakrukBoard, new: MakrukBoard) -> Optional[str]:
+    """Colour ('w'/'b') of the piece that just moved, if unambiguous."""
+    try:
+        removed, appeared = [], []
+        for i in range(64):
+            a, b = old.board[i], new.board[i]
+            if a != b:
+                if a is not None:
+                    removed.append((i, a))
+                if b is not None:
+                    appeared.append((i, b))
+        if len(appeared) != 1:
+            return None
+        ti, tp = appeared[0]
+        for fi, fp in removed:
+            if fi != ti and fp.lower() == tp.lower():
+                return "w" if fp.isupper() else "b"
+    except Exception:
+        pass
+    return None
+
+
 def parse_clock(clock: str) -> Optional[int]:
     """Parse "10:00" / "0:07" into seconds."""
     try:
@@ -118,6 +142,16 @@ class Bot:
         self.moves: List[str] = []
         self.last_eval: Optional[Dict] = None
         self.greeted = set()
+        # Our own PlayOK name is known from the login before we even sit;
+        # combined with the sent-text list below this prevents the bot from
+        # replying to its own chat messages.
+        self.my_name = (cfg.username or "").strip()
+        self.sent_echoes: List[Tuple[str, float]] = []
+        self._bot_senders = set()
+        self.ignore_users = {u.strip().lower()
+                             for u in (getattr(cfg, "ignore_users", "") or "").split(",")
+                             if u.strip()}
+        self._sender_reply_log: Dict[str, List[float]] = {}
         self.chat_mark = None                 # (first_text, count)
         self.chat_history: List[str] = []
         self.replies: "queue.Queue[str]" = queue.Queue()
@@ -128,24 +162,106 @@ class Bot:
         self.sem = threading.Semaphore(2)
         self._recent_senders: Dict[str, float] = {}
         self._move_retries = 0
+        self._move_retries_max = 4
         self._my_turn_flag = False
+        self._opp_turn_flag = False
+        self._need_reload = False
+        # Pending move bookkeeping.  A move is attempted once per board
+        # position and retried (same position, still our turn) if the clicks
+        # did not register — PlayOK sometimes misses clicks on a slow or busy
+        # page, and previously the bot never retried, letting the clock run
+        # out.
+        self._pending_key = None
+        self._pending_uci = ""
+        self._last_attempt_at = 0.0
+        self._retry_gap = 1.6
+        self._turn_key = None
+        self._turn_since = 0.0
+        # Page freshness tracking
+        self._state_sig = None
+        self._state_changed_at = time.time()
+        # Watchdog heartbeat
+        self._hb = time.time()
+        self._wd_stop = threading.Event()
+        self._wd_kills = 0
+        self._watchdog_started = False
+
+    # ── watchdog ─────────────────────────────────────────────────────
+    def _beat(self):
+        self._hb = time.time()
+
+    def _reset_game_state(self):
+        self.last_board_key = None
+        self.last_moved_key = None
+        self._pending_key = None
+        self._pending_uci = ""
+        self._last_attempt_at = 0.0
+        self._turn_key = None
+        self._turn_since = 0.0
+        self._move_retries = 0
+        self._my_turn_flag = False
+        self._opp_turn_flag = False
+        self.have_board = False
+        self.moves = []
+
+    def _start_watchdog(self):
+        if self._watchdog_started:
+            return
+        self._watchdog_started = True
+        self._wd_stop.clear()
+
+        def loop():
+            limit = float(self.cfg.stall_timeout_s)
+            while not self._wd_stop.wait(5.0):
+                silent = time.time() - self._hb
+                if silent <= limit:
+                    self._wd_kills = 0
+                    continue
+                self._wd_kills += 1
+                log.error("no progress for %.0fs (Playwright call stuck?) — "
+                          "killing browser processes to force a reconnect "
+                          "(try %d)", silent, self._wd_kills)
+                try:
+                    exe = os.path.basename(self.engine.path or "")
+                    n = kill_browser_processes(exclude=(exe,) if exe else ())
+                    log.warning("watchdog killed %d browser process(es)", n)
+                except Exception as e:
+                    log.warning("watchdog kill failed: %s", e)
+                self._hb = time.time()
+                if self._wd_kills >= 4:
+                    log.critical("bot is still stuck after %d recovery "
+                                 "attempts — exiting so the container can "
+                                 "restart", self._wd_kills)
+                    try:
+                        self.engine.stop()
+                    except Exception:
+                        pass
+                    os._exit(1)
+                time.sleep(4.0)
+
+        threading.Thread(target=loop, name="watchdog", daemon=True).start()
 
     # ── connection ───────────────────────────────────────────────────
     def _connect(self):
+        self._beat()
         if self.session:
             try:
                 self.session.close()
             except Exception:
                 pass
+        self._beat()
         self.session = PlayOKSession(self.cfg)
+        self.session.keepalive = self._beat
         self.session.start()
         self.table_id = self.session.table_id
         self.my_seat = None
-        self.my_name = ""
+        self.my_name = (self.cfg.username or "").strip()
         self.chat_mark = None
-        self.last_board_key = None
-        self.last_moved_key = None
-        self.have_board = False
+        self._reset_game_state()
+        self._state_sig = None
+        self._state_changed_at = time.time()
+        self._need_reload = False
+        self._beat()
 
     def run(self):
         path = ensure_engine(self.cfg.engine_path, self.cfg.engine_url,
@@ -158,6 +274,7 @@ class Bot:
         self.engine.start()
         if not self.cfg.deepseek_api_key:
             log.warning("DEEPSEEK_API_KEY not set — chat answers will be skipped")
+        self._start_watchdog()
         try:
             self._connect()
         except LoginError as e:
@@ -171,6 +288,7 @@ class Bot:
                 raise
             except Exception as e:
                 log.exception("loop error: %s", e)
+                self._beat()
                 time.sleep(1.5)
                 try:
                     self._connect()
@@ -180,15 +298,91 @@ class Bot:
                     raise SystemExit(3)
                 except Exception as e2:
                     log.error("reconnect failed: %s", e2)
+                    self._beat()
                     time.sleep(5)
             time.sleep(max(0.05, float(self.cfg.poll_s)))
 
     # ── one loop step ────────────────────────────────────────────────
+    @staticmethod
+    def _pregame(state) -> bool:
+        status = (state.get("status") or "").lower()
+        return bool(state.get("start")) or "waiting" in status \
+            or "select" in status or "awaiting" in status
+
+    def _page_is_stale(self, state, players) -> bool:
+        """Detect a page whose WebSocket no longer updates the DOM.
+
+        Two cases:
+        * before a game (waiting for an opponent): the state is unchanged for
+          a long time -> reload to get a fresh WebSocket / seat;
+        * during a game, on the opponent's turn: their clock should tick
+          every second, so a frozen clock means the page is stalled.
+        """
+        now = time.time()
+        pieces = state.get("pieces") or []
+        try:
+            sig = (state.get("title") or "", state.get("status") or "",
+                   bool(state.get("start")),
+                   tuple(sorted((int(q["c"]), int(q["r"]), int(q["i"]))
+                                for q in pieces)),
+                   tuple((q.get("name") or "", q.get("clock") or "",
+                          bool(q.get("toMove"))) for q in players))
+        except Exception:
+            return False
+        if sig != self._state_sig:
+            self._state_sig = sig
+            self._state_changed_at = now
+            return False
+        idle = now - self._state_changed_at
+        if self._pregame(state) or len(pieces) < 2:
+            if idle > self.cfg.idle_reload_s:
+                log.warning("no change at the table for %.0f min before a "
+                            "game — reloading the page for a fresh "
+                            "connection", idle / 60.0)
+                return True
+            return False
+        if self.my_seat is None or self.my_seat >= len(players):
+            return False
+        my_turn = bool(players[self.my_seat].get("toMove"))
+        other = 1 - self.my_seat
+        opp = players[other] if other < len(players) else {}
+        opp_turn = bool(opp.get("toMove"))
+        if (not my_turn) and opp_turn \
+                and parse_clock(opp.get("clock", "")) is not None \
+                and idle > self.cfg.opp_stall_s:
+            log.warning("opponent's clock has been frozen at %s for %.0fs — "
+                        "the page/WebSocket looks stalled; reloading",
+                        opp.get("clock", ""), idle)
+            return True
+        return False
+
     def tick(self):
+        self._beat()
         s = self.session
-        self._flush_replies()
+        if not self._my_turn_flag:
+            self._flush_replies()
+        if self._need_reload:
+            self._need_reload = False
+            log.warning("resyncing the PlayOK page (fresh WebSocket)…")
+            if not s.reload():
+                raise RuntimeError("page reload failed")
+            self._reset_game_state()
+            self.my_seat = None
+            self.my_name = (self.cfg.username or "").strip()
+            self._state_sig = None
+            self._state_changed_at = time.time()
+            self._beat()
+            return
         state = s.read_state()
-        if not state or not state.get("hasTable"):
+        if not state:
+            raise RuntimeError("could not read the PlayOK page")
+        if state.get("app") is False:
+            # the page lost the game app (reconnect overlay / kicked out)
+            log.warning("PlayOK app view is gone — reloading the page")
+            self._need_reload = True
+            return
+        if not state.get("hasTable"):
+            self._state_sig = None
             now = time.time()
             if now - self.last_open_at > 6:
                 self.last_open_at = now
@@ -199,6 +393,7 @@ class Bot:
                                     "new table #%s created in the room",
                                     self.table_id, s.table_id)
                         self.table_id = s.table_id
+            self._beat()
             return
         players = state.get("players") or []
         if self.my_seat is not None:
@@ -208,7 +403,12 @@ class Bot:
             if _is_placeholder(nm):
                 log.info("seat lost (now %r) — will sit again", nm)
                 self.my_seat = None
-                self.my_name = ""
+                self.my_name = (self.cfg.username or "").strip()
+                self._my_turn_flag = False
+                self._opp_turn_flag = False
+        if self._page_is_stale(state, players):
+            self._need_reload = True
+            return
         self._maybe_sit(state, players)
         if self.my_seat is not None and state.get("start") and self.cfg.auto_start:
             if time.time() - self.last_start_at > 1.5:
@@ -216,6 +416,7 @@ class Bot:
                 s.press_start(state)
         self._process_chat(state)
         self._maybe_move(state, players)
+        self._beat()
 
     # ── seating ──────────────────────────────────────────────────────
     def _maybe_sit(self, state, players):
@@ -245,6 +446,44 @@ class Bot:
                  "White" if self.my_color == "w" else "Black")
 
     # ── chat ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _norm_text(t: str) -> str:
+        t = (t or "").lower()
+        t = re.sub(r"[^0-9a-z\u0e00-\u0e7f]+", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    def _is_own_echo(self, text: str) -> bool:
+        """True when ``text`` is just our own chat message echoed back."""
+        n = self._norm_text(text)
+        if not n:
+            return False
+        now = time.time()
+        self.sent_echoes = [(t, ts) for t, ts in self.sent_echoes
+                            if now - ts < 180]
+        for t, ts in self.sent_echoes:
+            if n == t or (len(n) > 6 and (n in t or t in n)):
+                return True
+        return False
+
+    def _looks_like_bot(self, text: str) -> bool:
+        """Detect canned answers of another copy of this bot."""
+        low = (text or "").lower()
+        for pat in (self.cfg.creator_text_th, self.cfg.creator_text_en):
+            p = (pat or "").lower().replace("🤖", "").strip()
+            if len(p) > 8 and p in low:
+                return True
+        g = (self.cfg.greeting_text or "").lower()
+        if "{name}" in g:
+            pre = g.split("{name}")[0].strip()
+            if len(pre) >= 6 and low.startswith(pre):
+                return True
+        return False
+
+    def _is_me(self, name: str) -> bool:
+        low = (name or "").lower()
+        return low in ((self.my_name or "").lower(),
+                       (self.cfg.username or "").lower())
+
     def _process_chat(self, state):
         msgs = self.session.read_chat()
         if not msgs:
@@ -265,12 +504,24 @@ class Bot:
             sender = (m.get("sender") or "").strip()
             if not text:
                 continue
+            # never store / answer our own messages
+            if sender and self._is_me(sender):
+                continue
+            if sender and self._is_own_echo(text):
+                log.debug("ignoring own chat echo: %s", text[:60])
+                continue
             self.chat_history.append(f"{sender or 'system'}: {text}")
             self.chat_history = self.chat_history[-12:]
             if not sender:
                 self._system_line(text)
-            elif sender != self.my_name:
-                self._handle_player_chat(sender, text)
+                continue
+            low = sender.lower()
+            if low in self.ignore_users:
+                continue
+            if low in self._bot_senders:
+                log.debug("ignoring %s (known bot)", sender)
+                continue
+            self._handle_player_chat(sender, text)
 
     def _system_line(self, text: str):
         if not text.startswith("+"):
@@ -280,11 +531,14 @@ class Bot:
             return
         name = m.group(1)
         low = text.lower()
-        if "join" in low and name != self.my_name:
+        if "join" in low and not self._is_me(name) \
+                and name.lower() not in self._bot_senders:
             self._greet(name)
 
     def _greet(self, name: str):
         if not self.cfg.greet_on_join or not self.cfg.greeting_text:
+            return
+        if self._is_me(name) or name.lower() in self.ignore_users:
             return
         if name in self.greeted:
             return
@@ -294,11 +548,23 @@ class Bot:
         self.replies.put(txt)
 
     def _handle_player_chat(self, sender: str, text: str):
-        now = time.time()
-        last = self._recent_senders.get(sender, 0)
-        if now - last < 1.0:
+        if self._looks_like_bot(text):
+            # Another copy of this bot is in the room: never talk to it.
+            self._bot_senders.add(sender.lower())
+            log.info("ignoring %s — looks like another bot (canned reply)",
+                     sender)
             return
-        self._recent_senders[sender] = now
+        now = time.time()
+        hist = [t for t in self._sender_reply_log.get(sender, [])
+                if now - t < self.cfg.sender_window_s]
+        if hist and now - hist[-1] < self.cfg.per_sender_cooldown_s:
+            log.debug("cooldown for %s", sender)
+            return
+        if len(hist) >= self.cfg.max_replies_per_sender:
+            log.debug("reply limit reached for %s", sender)
+            return
+        hist.append(now)
+        self._sender_reply_log[sender] = hist
         kind = classify(text)
         log.info("chat from %s [%s]: %s", sender, kind, text[:100])
         if kind == "creator":
@@ -347,51 +613,112 @@ class Bot:
                 log.warning("chat worker failed: %s", e)
 
     def _flush_replies(self):
-        while True:
-            try:
-                txt = self.replies.get_nowait()
-            except queue.Empty:
-                return
-            wait = self.cfg.chat_reply_cooldown_s - (time.time() - self.last_reply_at)
-            if wait > 0:
-                time.sleep(min(wait, 1.5))
-            if self.session:
-                self.session.send_chat(txt)
-            self.last_reply_at = time.time()
+        try:
+            txt = self.replies.get_nowait()
+        except queue.Empty:
+            return
+        wait = self.cfg.chat_reply_cooldown_s - (time.time() - self.last_reply_at)
+        if wait > 0:
+            time.sleep(min(wait, 1.0))
+        if self.session and self.session.send_chat(txt):
+            self.sent_echoes.append((self._norm_text(txt), time.time()))
+            self.sent_echoes = self.sent_echoes[-30:]
+        self.last_reply_at = time.time()
 
     # ── game ─────────────────────────────────────────────────────────
-    def _movetime(self, players) -> int:
+    def _movetime(self, players):
+        """Return (think_ms, remaining_seconds_or_None) for our side."""
         ms = max(50, int(self.cfg.think_ms))
+        remaining = None
         try:
-            if self.cfg.time_fraction > 0 and self.my_seat is not None:
-                sec = parse_clock((players[self.my_seat] or {}).get("clock", ""))
-                if sec is not None:
-                    ms = min(ms, max(80, int(sec * self.cfg.time_fraction * 1000)))
+            if self.my_seat is not None:
+                remaining = parse_clock(
+                    (players[self.my_seat] or {}).get("clock", ""))
+        except Exception:
+            remaining = None
+        if remaining is not None:
+            budget = int(remaining * 1000) - 900      # safety margin
+            if self.cfg.time_fraction > 0:
+                budget = min(budget,
+                             int(remaining * 1000 * self.cfg.time_fraction))
+            ms = max(60, min(ms, budget))
+        return ms, remaining
+
+    @staticmethod
+    def _legal_uci(board: MakrukBoard, uci: str) -> bool:
+        try:
+            frm = algebraic_to_square(uci[0:2])
+            to = algebraic_to_square(uci[2:4])
+            return board.is_legal_move(frm, to)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _fallback_move(board: MakrukBoard) -> str:
+        """Any legal move — used if the engine cannot answer in time."""
+        try:
+            moves = board.get_all_legal_moves()
+            if moves:
+                frm, to = random.choice(moves)
+                return square_to_algebraic(frm) + square_to_algebraic(to)
         except Exception:
             pass
-        return ms
+        return ""
 
     def _maybe_move(self, state, players):
         pieces = state.get("pieces") or []
         if self.my_seat is None or len(pieces) < 2 or self.my_seat >= len(players):
             return
-        status = (state.get("status") or "").lower()
-        if state.get("start") or "waiting" in status or "select" in status \
-                or "awaiting" in status:
+        if self._pregame(state):
             self._my_turn_flag = False
+            self._opp_turn_flag = False
+            if self.have_board or self.last_board_key is not None:
+                self._reset_game_state()
             return
-        key = tuple(sorted((int(p["c"]), int(p["r"]), int(p["i"])) for p in pieces))
-        if key == self.last_board_key:
-            self._my_turn_flag = bool(players[self.my_seat].get("toMove"))
-            return
-
+        key = tuple(sorted((int(p["c"]), int(p["r"]), int(p["i"]))
+                           for p in pieces))
+        now = time.time()
         my_turn = bool(players[self.my_seat].get("toMove"))
-        self._my_turn_flag = my_turn
         other = 1 - self.my_seat
-        opp_turn = bool((players[other] or {}).get("toMove")) if other < len(players) else False
+        opp_turn = (bool((players[other] or {}).get("toMove"))
+                    if other < len(players) else False)
+        self._opp_turn_flag = opp_turn
 
-        # record the move that just happened (diff against the old board)
+        if key == self.last_board_key:
+            # ── the position has not changed since the previous tick ──
+            self._my_turn_flag = my_turn
+            if not my_turn:
+                self._turn_key = None
+                return
+            if self._turn_key != key:
+                self._turn_key = key
+                self._turn_since = now
+            if key == self.last_moved_key:
+                # We already played from this position, yet the page still
+                # says it is our turn: the move was rejected, or the page
+                # did not process it.  Wait a few seconds, then play again.
+                if now - self._turn_since < 8.0:
+                    return
+                log.warning("still our turn %.0fs after our move — the move "
+                            "was not accepted; retrying",
+                            now - self._turn_since)
+                self.last_moved_key = None
+                self._pending_key = None
+                self._pending_uci = ""
+            if self._pending_key != key:
+                self._pending_key = key
+                self._pending_uci = ""
+                self._last_attempt_at = 0.0
+            if now - self._last_attempt_at < self._retry_gap:
+                return
+            log.warning("still our turn on the same position — retrying "
+                        "the move")
+            self._perform_move(state, players, key)
+            return
+
+        # ── the board changed: rebuild our model of the position ─────
         new_board = board_from_pieces(pieces, self.my_color)
+        mover = _diff_mover(self.board, new_board) if self.have_board else None
         if self.have_board:
             mv = describe_diff(self.board, new_board)
             if mv:
@@ -402,29 +729,94 @@ class Bot:
             stm = self.my_color
         elif opp_turn:
             stm = "b" if self.my_color == "w" else "w"
+        elif mover:
+            stm = "b" if mover == "w" else "w"
         else:
             stm = "b" if self.board.side_to_move == "w" else "w"
         new_board.side_to_move = stm
         self.board = new_board
         self.have_board = True
         self.last_board_key = key
-        if not my_turn or key == self.last_moved_key:
-            return
 
-        fen = new_board.get_fen()
-        movetime = self._movetime(players)
-        an = self.engine.analyse(fen, movetime, new_game=False)
-        if not an.best:
-            log.warning("engine returned no move")
+        # The "to move" arrow is the primary turn indicator.  If it is
+        # missing/stale right after the opponent's move, infer that it is
+        # our turn from the board difference instead of waiting forever.
+        if not my_turn and mover is not None and mover != self.my_color:
+            log.info("turn arrow not shown after the opponent's move — "
+                     "it is our turn")
+            my_turn = True
+        self._my_turn_flag = my_turn
+        if not my_turn:
+            self._pending_key = None
+            self._pending_uci = ""
+            self._turn_key = None
             return
-        sc, mt = score_to_white(fen, an.score, an.mate)
-        self.last_eval = {"score": sc, "mate": mt, "depth": an.depth}
-        uci = an.best[:4]
+        if key == self.last_moved_key:
+            # Board changed but it is the very position we already moved
+            # from (e.g. the move was rejected and the display stayed) —
+            # allow playing again.
+            self.last_moved_key = None
+        self._pending_key = key
+        self._pending_uci = ""
+        self._last_attempt_at = 0.0
+        self._turn_key = key
+        self._turn_since = now
+        self._perform_move(state, players, key)
+
+    def _perform_move(self, state, players, key):
+        new_board = self.board
+        movetime, remaining = self._movetime(players)
+        urgent = remaining is not None and remaining <= 3
+
+        uci = self._pending_uci
+        retry = bool(uci)
+        an = Analysis()
+        sc = mt = None
+        if not uci:
+            if not urgent:
+                t0 = time.time()
+                hard = max(1.5, movetime / 1000.0 + 2.5)
+                if remaining is not None:
+                    hard = max(0.8, min(hard, remaining - 0.8))
+                for attempt in range(2):
+                    an = self.engine.analyse(new_board.get_fen(), movetime,
+                                             new_game=False, hard_timeout=hard)
+                    if an.best and self._legal_uci(new_board, an.best):
+                        uci = an.best[:4]
+                        break
+                    if an.best:
+                        log.warning("engine returned an illegal move %r — "
+                                    "restarting the engine", an.best)
+                    self.engine.restart()
+                    if time.time() - t0 > max(4.0, movetime / 1000.0 + 2.0):
+                        break
+            else:
+                log.warning("low on time (%ss left) — playing immediately",
+                            remaining)
+
+            used_fallback = False
+            if not uci:
+                # Never lose on time because the engine is stuck or the
+                # clock is nearly empty: play any legal move instead.
+                uci = self._fallback_move(new_board)
+                if not uci:
+                    return
+                used_fallback = True
+                log.warning("engine unavailable — fallback legal move %s", uci)
+                self.engine.restart()
+            else:
+                sc, mt = score_to_white(new_board.get_fen(), an.score, an.mate)
+                self.last_eval = {"score": sc, "mate": mt, "depth": an.depth}
+            self._pending_uci = uci      # reuse if a retry is needed
+        else:
+            log.warning("retrying move %s on the same position", uci)
+
         try:
             frm = algebraic_to_square(uci[:2])
             to = algebraic_to_square(uci[2:4])
         except Exception:
-            log.warning("bad engine move %r", an.best)
+            log.warning("bad move %r", uci)
+            self._pending_uci = ""
             return
         fr, fc = divmod(frm, 8)
         tr, tc = divmod(to, 8)
@@ -434,13 +826,19 @@ class Bot:
         else:
             s_cell = (7 - fc, fr)
             d_cell = (7 - tc, tr)
-        log.info("playing %s  (eval %s, depth %s, %d ms)", an.best,
-                 fmt_eval(sc, mt), an.depth, movetime)
+        if retry:
+            log.info("playing %s (retry, clock %ss)", uci, remaining)
+        elif used_fallback:
+            log.info("playing %s (fallback, %d ms)", uci, movetime)
+        else:
+            log.info("playing %s  (eval %s, depth %s, %d ms, clock %ss)",
+                     uci, fmt_eval(sc, mt), an.depth, movetime, remaining)
+        self._last_attempt_at = time.time()
         self.session.click_cell(state, s_cell[0], s_cell[1])
         time.sleep(0.12)
         self.session.click_cell(state, d_cell[0], d_cell[1])
 
-        # Verify the move landed; retry a few times if the click missed.
+        # Verify the move landed; retry if the click missed.
         time.sleep(0.6)
         try:
             st2 = self.session.read_state()
@@ -451,16 +849,25 @@ class Bot:
             key2 = None
         if key2 == key:
             self._move_retries += 1
-            log.warning("move %s did not register (attempt %d)",
-                        analysis.best, self._move_retries)
-            if self._move_retries >= 3:
+            log.warning("move %s did not register (attempt %d/%d)",
+                        uci, self._move_retries, self._move_retries_max)
+            self.last_moved_key = None          # keep retrying this position
+            if self._move_retries >= self._move_retries_max:
                 self._move_retries = 0
-                self.last_moved_key = key       # give up on this position
+                log.warning("move keeps failing — reloading the page and "
+                            "restarting the engine")
+                self.engine.restart()
+                self._pending_key = None
+                self._pending_uci = ""
+                self._need_reload = True
             else:
-                self.last_moved_key = None      # retry on the next tick
+                # small backoff that grows with every failed attempt
+                self._last_attempt_at = time.time() + 0.4 * self._move_retries
         else:
             self._move_retries = 0
             self.last_moved_key = key
+            self._pending_key = None
+            self._pending_uci = ""
 
 
 # ── entry point ──────────────────────────────────────────────────────

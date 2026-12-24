@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+# engine binaries are large: keep them out of git, mount them on the server
+engine/*
+!engine/.gitkeep

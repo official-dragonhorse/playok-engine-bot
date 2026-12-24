@@ -161,67 +161,112 @@ class Engine:
 
     def stop(self):
         with self._lock:
-            if self.proc:
-                try:
-                    self._send("quit")
-                    self.proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
-                self.proc = None
+            self._stop_locked()
+
+    def _stop_locked(self):
+        proc = self.proc
+        self.proc = None
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                proc.stdin.write("quit\n")
+                proc.stdin.flush()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        for fn in (lambda: proc.stdin.close(), lambda: proc.wait(timeout=1)):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _restart_locked(self):
+        log.warning("restarting engine process")
+        self._stop_locked()
+        try:
+            self.start()
+        except Exception as e:
+            log.error("engine restart failed: %s", e)
+
+    def restart(self):
+        with self._lock:
+            self._restart_locked()
 
     # ── search ───────────────────────────────────────────────────────
     def analyse(self, fen: str, movetime_ms: int,
-                new_game: bool = False) -> Analysis:
+                new_game: bool = False,
+                hard_timeout: float = 0.0) -> Analysis:
+        """Search ``fen`` for ``movetime_ms`` and return the best move + eval.
+
+        An ``isready``/``readyok`` barrier is placed before every search so
+        output from an older search (e.g. a late ``bestmove`` after a
+        timeout) can never be mistaken for this search's answer.  Any
+        timeout or engine failure restarts the engine process.
+        """
         movetime_ms = max(20, int(movetime_ms))
         with self._lock:
             if not self.proc or self.proc.poll() is not None:
-                self.start()
-            # drain stale output
-            while True:
-                try:
-                    self._q.get_nowait()
-                except queue.Empty:
-                    break
-            if new_game:
-                self._new_game()
-            self._send(f"position fen {fen}")
-            self._send(f"go movetime {movetime_ms}")
-            out = Analysis()
-            deadline = time.time() + movetime_ms / 1000.0 + 10.0
-            best = ""
-            while time.time() < deadline:
-                try:
-                    line = self._q.get(timeout=0.1)
-                except queue.Empty:
-                    if self.proc.poll() is not None:
+                self._restart_locked()
+            if not self.proc:
+                return Analysis()
+            try:
+                if new_game:
+                    self._new_game()
+                limit = float(hard_timeout) if hard_timeout and hard_timeout > 0 \
+                    else movetime_ms / 1000.0 + 8.0
+                self._send(f"position fen {fen}")
+                self._send("isready")
+                self._read_until(lambda l: l.strip() == "readyok",
+                                 min(15.0, max(0.8, limit)))
+                self._send(f"go movetime {movetime_ms}")
+                out = Analysis()
+                deadline = time.time() + limit
+                got = False
+                while time.time() < deadline:
+                    try:
+                        line = self._q.get(timeout=0.1)
+                    except queue.Empty:
+                        if self.proc.poll() is not None:
+                            raise RuntimeError("engine exited during search")
+                        continue
+                    if line.startswith("info") and " score " in line:
+                        parts = line.split()
+                        try:
+                            i = parts.index("score")
+                            if parts[i + 1] == "cp":
+                                out.score = int(parts[i + 2])
+                                out.mate = None
+                            elif parts[i + 1] == "mate":
+                                out.mate = int(parts[i + 2])
+                                out.score = None
+                        except Exception:
+                            pass
+                        try:
+                            out.depth = int(parts[parts.index("depth") + 1])
+                        except Exception:
+                            pass
+                        if " pv " in line:
+                            pv = line.split(" pv ", 1)[1].split()
+                            if pv:
+                                out.pv = pv
+                    elif line.startswith("bestmove"):
+                        parts = line.split()
+                        out.best = parts[1] if len(parts) > 1 else ""
+                        got = True
                         break
-                    continue
-                if line.startswith("info") and " score " in line:
-                    parts = line.split()
-                    try:
-                        i = parts.index("score")
-                        if parts[i + 1] == "cp":
-                            out.score = int(parts[i + 2])
-                            out.mate = None
-                        elif parts[i + 1] == "mate":
-                            out.mate = int(parts[i + 2])
-                            out.score = None
-                    except Exception:
-                        pass
-                    try:
-                        out.depth = int(parts[parts.index("depth") + 1])
-                    except Exception:
-                        pass
-                    if " pv " in line:
-                        pv = line.split(" pv ", 1)[1].split()
-                        if pv:
-                            out.pv = pv
-                elif line.startswith("bestmove"):
-                    parts = line.split()
-                    best = parts[1] if len(parts) > 1 else ""
-                    break
-            out.best = best
-            return out
+                if not got or not out.best or out.best in ("(none)", "0000"):
+                    log.warning("engine gave no usable move for %s — restarting",
+                                fen.split(" ")[0][:40])
+                    self._restart_locked()
+                    return Analysis()
+                return out
+            except Exception as e:
+                log.warning("engine error (%s) — restarting", e)
+                self._restart_locked()
+                return Analysis()

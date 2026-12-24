@@ -95,13 +95,20 @@ class Config:
     greeting_text: str = ""          # e.g. "สวัสดีครับ {name} ขอให้สนุกนะครับ"
     greet_on_join: bool = True
     chat_reply_cooldown_s: float = 1.2
-    chat_max_replies_per_msg: int = 1
+    ignore_users: str = ""           # comma separated names never to answer
+    per_sender_cooldown_s: float = 5.0
+    max_replies_per_sender: int = 5
+    sender_window_s: float = 180.0
     # ── Browser / loop ────────────────────────────────────────────────
     headless: bool = True
     browser_executable: str = ""
     viewport_width: int = 1300
     viewport_height: int = 850
     poll_s: float = 0.35
+    # Long-run self-healing:
+    stall_timeout_s: float = 90.0    # watchdog: no tick progress for this long -> kill browser + reconnect
+    idle_reload_s: float = 600.0     # pre-game table unchanged this long -> reload page
+    opp_stall_s: float = 180.0       # opponent's clock frozen this long -> page/WS stalled -> reload
     log_level: str = "INFO"
 
 
@@ -155,11 +162,18 @@ def load_config() -> Config:
     cfg.greeting_text = _env("GREETING_TEXT", "")
     cfg.greet_on_join = _env_bool("GREET_ON_JOIN", True)
     cfg.chat_reply_cooldown_s = _env_float("CHAT_COOLDOWN_S", 1.2)
+    cfg.ignore_users = _env("IGNORE_USERS", "")
+    cfg.per_sender_cooldown_s = _env_float("PER_SENDER_COOLDOWN_S", 5.0)
+    cfg.max_replies_per_sender = _env_int("MAX_REPLIES_PER_SENDER", 5)
+    cfg.sender_window_s = _env_float("SENDER_WINDOW_S", 180.0)
 
     cfg.headless = _env_bool("HEADLESS", True)
     cfg.browser_executable = _env("BROWSER_EXECUTABLE", "")
     cfg.viewport_width = _env_int("VIEWPORT_WIDTH", 1300)
     cfg.viewport_height = _env_int("VIEWPORT_HEIGHT", 850)
     cfg.poll_s = _env_float("POLL_MS", 350) / 1000.0
+    cfg.stall_timeout_s = max(20.0, _env_float("WATCHDOG_TIMEOUT_S", 90.0))
+    cfg.idle_reload_s = max(30.0, _env_float("IDLE_RELOAD_S", 600.0))
+    cfg.opp_stall_s = max(30.0, _env_float("OPPONENT_STALL_S", 180.0))
     cfg.log_level = _env("LOG_LEVEL", "INFO").upper()
     return cfg
