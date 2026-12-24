@@ -28,6 +28,51 @@ class Analysis:
     pv: List[str] = field(default_factory=list)
 
 
+def ensure_engine(path: str, url: str = "", sha256: str = "") -> str:
+    """Make sure the engine binary exists; download it from ``url`` if not.
+
+    This lets the container run with a plain (named) volume — no host bind
+    mount is needed to get an engine onto the server.
+    """
+    import hashlib
+    import requests
+
+    path = os.path.expanduser(path.strip())
+    if os.path.exists(path) and os.path.getsize(path) > 4096:
+        try:
+            os.chmod(path, os.stat(path).st_mode | 0o111)
+        except Exception:
+            pass
+        return path
+    if not url:
+        raise FileNotFoundError(
+            f"engine not found at {path} and ENGINE_URL is empty")
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".part"
+    log.info("downloading engine: %s -> %s", url, path)
+    r = requests.get(url, timeout=180, stream=True,
+                     headers={"User-Agent": "vantroot-bot/1.0"})
+    r.raise_for_status()
+    with open(tmp, "wb") as f:
+        for chunk in r.iter_content(1 << 16):
+            if chunk:
+                f.write(chunk)
+    if sha256:
+        h = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        if h.hexdigest().lower() != sha256.strip().lower():
+            os.remove(tmp)
+            raise RuntimeError("engine download checksum mismatch")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    log.info("engine downloaded (%d bytes)", os.path.getsize(path))
+    return path
+
+
 class Engine:
     def __init__(self, path: str, variant: str = "makruk", threads: int = 1,
                  hash_mb: int = 64, options: Optional[Dict[str, str]] = None):

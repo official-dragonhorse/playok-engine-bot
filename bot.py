@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 from chat_ai import (GameContext, build_user_content, call_deepseek,
                      classify, describe_pv, fmt_eval, is_thai, score_to_white)
 from config import load_config
-from engine import Analysis, Engine
+from engine import Analysis, Engine, ensure_engine
 from makruk_state import (MakrukBoard, algebraic_to_square, square_to_algebraic)
 from playok import PlayOKSession
 
@@ -103,6 +103,7 @@ def parse_clock(clock: str) -> Optional[int]:
 class Bot:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.table_id = str(cfg.table_id).lstrip("#")
         self.engine = Engine(cfg.engine_path, cfg.engine_variant,
                              cfg.engine_threads, cfg.engine_hash,
                              cfg.engine_options)
@@ -138,6 +139,7 @@ class Bot:
                 pass
         self.session = PlayOKSession(self.cfg)
         self.session.start()
+        self.table_id = self.session.table_id
         self.my_seat = None
         self.my_name = ""
         self.chat_mark = None
@@ -146,7 +148,13 @@ class Bot:
         self.have_board = False
 
     def run(self):
-        log.info("starting engine: %s", self.cfg.engine_path)
+        path = ensure_engine(self.cfg.engine_path, self.cfg.engine_url,
+                             self.cfg.engine_sha256)
+        if path != self.engine.path:
+            self.engine = Engine(path, self.cfg.engine_variant,
+                                 self.cfg.engine_threads, self.cfg.engine_hash,
+                                 self.cfg.engine_options)
+        log.info("starting engine: %s", path)
         self.engine.start()
         if not self.cfg.deepseek_api_key:
             log.warning("DEEPSEEK_API_KEY not set — chat answers will be skipped")
@@ -175,7 +183,13 @@ class Bot:
             now = time.time()
             if now - self.last_open_at > 6:
                 self.last_open_at = now
-                s.open_table(self.cfg.table_id)
+                if s.open_table(self.table_id,
+                                allow_create=self.cfg.create_table_if_missing):
+                    if s.table_id != self.table_id:
+                        log.warning("table #%s does not exist — now at the "
+                                    "new table #%s created in the room",
+                                    self.table_id, s.table_id)
+                        self.table_id = s.table_id
             return
         players = state.get("players") or []
         if self.my_seat is not None:

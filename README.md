@@ -8,7 +8,7 @@
 
 - 🪑 **นั่งโต๊ะตามที่สั่ง** — กำหนด `TABLE_ID` แล้วบอทจะเข้าห้อง `#NNN` และนั่งที่นั่งว่าง (หรือเลือกที่นั่ง 1/2)
 - ▶️ **กด START** อัตโนมัติเมื่อคู่แข่งพร้อม (ปิดได้ด้วย `AUTO_START=false`)
-- ♟️ **เดินหมากด้วย engine** — โหลดไฟล์ engine ที่กำหนด, คิดตาม `THINK_MS`, เดินในเวลาที่กำหนด (จำกัดตามเวลานาฬิกาก็ได้)
+- ♟️ **เดินหมากด้วย engine** — โหลดไฟล์ engine ที่กำหนด (ถ้ายังไม่มีจะดาวน์โหลดจาก `ENGINE_URL` ให้เอง), คิดตาม `THINK_MS`, เดินในเวลาที่กำหนด (จำกัดตามเวลานาฬิกาก็ได้)
 - 👋 **ทักทายคนใหม่** — พิมพ์ข้อความ `GREETING_TEXT` (รองรับ `{name}`) เมื่อมีคนเข้าโต๊ะ/ห้องใหม่
 - 💬 **ตอบแชทด้วย DeepSeek** — มี system prompt (แก้ไขได้) และส่ง context ของเกมให้
   - ถ้าถามถึงสถานการณ์ในเกม → ใช้ **eval score** จาก engine ตอบ
@@ -29,7 +29,7 @@ playok-engine-bot/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
-└── engine/           # วางไฟล์ engine ที่นี่ (เช่น fairy-stockfish)
+└── engine/           # ไม่ต้องวางไฟล์เองก็ได้ (โหลดอัตโนมัติ) — หรือใส่ไฟล์ engine ที่นี่
 ```
 
 ## ตั้งค่า (Environment Variables)
@@ -42,7 +42,10 @@ playok-engine-bot/
 | `PLAYOK_USER` / `PLAYOK_PASS` | ล็อกอินด้วยบัญชี (เว้นว่าง = เล่นเป็น guest) | ว่าง |
 | `SEAT` | `0` = ที่นั่งว่างใดก็ได้, `1`/`2` = เลือกที่นั่ง | `0` |
 | `AUTO_SIT` / `AUTO_START` | นั่งโต๊ะ/กด START อัตโนมัติ | `true` |
+| `CREATE_TABLE_IF_MISSING` | ถ้าโต๊ะ `TABLE_ID` ไม่มีอยู่: สลับไปห้องของโต๊ะนั้นแล้วสร้างโต๊ะใหม่ให้ (PlayOK กำหนดเลขเอง — ดูใน log) ถ้า `false` จะรอจนกว่าโต๊ะจะถูกสร้าง | `true` |
 | `ENGINE_PATH` | path ไฟล์ engine ในคอนเทนเนอร์ | `/app/engine/fairy-stockfish` |
+| `ENGINE_URL` | URL ดาวน์โหลด engine ถ้ายังไม่มีไฟล์ (เว้นว่าง = ปิด) | Fairy-Stockfish x86-64 (latest) |
+| `ENGINE_SHA256` | checksum ตรวจไฟล์ที่ดาวน์โหลด (ไม่บังคับ) | ว่าง |
 | `ENGINE_VARIANT` | variant ของ engine | `makruk` |
 | `ENGINE_THREADS`, `ENGINE_HASH` | UCI options | `1`, `64` |
 | `ENGINE_OPTIONS` | option เพิ่มเติม เช่น `{"EvalFile":"/app/engine/makruk.nnue"}` | ว่าง |
@@ -62,23 +65,35 @@ playok-engine-bot/
 
 ## วิธี deploy บน EasyPanel
 
-### 1. เตรียมโปรเจกต์
-- อัปโหลดโฟลเดอร์นี้ขึ้น GitHub (หรือใช้วิธีวางไฟล์ใน server ก็ได้)
-- วางไฟล์ engine (Linux x86-64) ไว้ใน `engine/` เช่น `engine/fairy-stockfish` และ `chmod +x engine/fairy-stockfish`
-  - ดาวน์โหลด Fairy-Stockfish (Linux) ได้จาก https://github.com/fairy-stockfish/Fairy-Stockfish/releases (เลือกไฟล์ `fairy-stockfish-*_x86-64` หรือ largeboard)
-  - ถ้าใช้ NNUE ให้วางไฟล์ `.nnue` ไว้ใน `engine/` ด้วย แล้วตั้ง `ENGINE_OPTIONS={"EvalFile":"/app/engine/makruk.nnue"}`
+บอทโหลดไฟล์ engine ให้เองอัตโนมัติ (ดาวน์โหลด Fairy-Stockfish Linux x86-64 จาก `ENGINE_URL` ครั้งแรก แล้วเก็บไว้ใน volume) — **ไม่ต้องใช้ bind mount** และไม่ต้องมี SSH ไปวางไฟล์เอง
 
-### 2. สร้าง App ใน EasyPanel (แบบ Dockerfile)
-1. **Create App** → ตั้งชื่อ เช่น `playok-makruk-bot` → เชื่อม GitHub repo
+### 1. อัปโหลดโปรเจกต์ขึ้น GitHub
+- push โฟลเดอร์นี้ขึ้น repo (มี `Dockerfile` อยู่ที่ root) — ไม่ต้อง commit ไฟล์ engine
+
+### 2. สร้าง App ใน EasyPanel
+1. **Create App** → ตั้งชื่อ เช่น `playok-makruk-bot` → เชื่อม GitHub repo (branch ที่ต้องการ)
 2. **Build**: เลือก **Dockerfile** (path `./Dockerfile`)
-3. **Environment Variables**: เพิ่ม `TABLE_ID`, `DEEPSEEK_API_KEY`, `THINK_MS`, `GREETING_TEXT`, … (ตามตารางด้านบน)
-4. **Mounts**: เพิ่ม volume mount
-   - Source: `./engine` (หรือ path ที่เก็บไฟล์ engine บน server)
-   - Target: `/app/engine`
-5. กด **Deploy** แล้วดู **Logs** — จะเห็น `seated at seat #...`, `playing ...`, `chat → ...`
+3. **Environment Variables**: เพิ่ม
+   - `TABLE_ID=109`
+   - `DEEPSEEK_API_KEY=sk-...`
+   - `THINK_MS=600`
+   - `GREETING_TEXT=สวัสดีครับ {name} ยินดีต้อนรับครับ`
+   - (จะเปลี่ยนเป็น engine ตัวอื่นค่อยตั้ง `ENGINE_URL` / `ENGINE_SHA256`)
+4. **Mounts**: เพิ่มแบบ **Volume** (named volume — ไม่ใช่ bind)
+   - Name: `engine-data`
+   - Mount Path: `/app/engine`
+5. กด **Deploy** แล้วดู **Logs**: จะเห็น `downloading engine: https://...` ครั้งแรก, `engine ready: fairy-stockfish (makruk)`, `seated at seat #...`, `playing ...`, `chat → ...`
 
-### 3. หรือใช้ Docker Compose ใน EasyPanel
-สร้าง App ประเภท **Compose** แล้ววาง `docker-compose.yml` นี้ (พร้อม `.env` และโฟลเดอร์ `engine/`):
+### ทางเลือกอื่นสำหรับ engine
+- **ใช้ engine ของตัวเอง** (เช่น build ที่มี NNUE หรือไฟล์ที่โหลดมาเอง): ตั้ง `ENGINE_URL=` (เว้นว่าง) แล้ว mount ไฟล์เข้า `/app/engine/fairy-stockfish` — จะเป็น bind mount (`/path/on/host/fairy-stockfish:/app/engine/fairy-stockfish:ro`) หรือ Volume ที่มีไฟล์อยู่ก็ได้
+- **ฝังเข้า image ตั้งแต่ build** (ไม่ต้อง mount เลย): แก้ `Dockerfile` เพิ่ม
+  ```dockerfile
+  ADD https://github.com/fairy-stockfish/Fairy-Stockfish/releases/latest/download/fairy-stockfish_x86-64 /app/engine/fairy-stockfish
+  ```
+  (แต่ image จะใหญ่ขึ้นและต้อง rebuild เมื่ออยากอัปเดต engine)
+
+### หรือใช้ Docker Compose ใน EasyPanel
+สร้าง App ประเภท **Compose** แล้ววาง `docker-compose.yml` นี้ (ใช้ named volume `engine-data`):
 
 ```yaml
 services:
@@ -87,8 +102,11 @@ services:
     restart: unless-stopped
     env_file: .env
     volumes:
-      - ./engine:/app/engine:ro
+      - engine-data:/app/engine
     shm_size: "512m"
+
+volumes:
+  engine-data:
 ```
 
 ### รันในเครื่อง (ทดสอบ)

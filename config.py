@@ -66,8 +66,13 @@ class Config:
     seat: int = 0                    # 0 = any free seat, 1 or 2 = preferred seat number
     auto_start: bool = True
     auto_sit: bool = True
+    create_table_if_missing: bool = True
     # ── Engine ────────────────────────────────────────────────────────
     engine_path: str = "/app/engine/fairy-stockfish"
+    # Downloaded automatically on first run when ENGINE_PATH does not exist.
+    engine_url: str = ("https://github.com/fairy-stockfish/Fairy-Stockfish/"
+                       "releases/latest/download/fairy-stockfish_x86-64")
+    engine_sha256: str = ""
     engine_variant: str = "makruk"
     engine_threads: int = 1
     engine_hash: int = 64
@@ -107,8 +112,11 @@ def load_config() -> Config:
     cfg.seat = _env_int("SEAT", 0)
     cfg.auto_start = _env_bool("AUTO_START", True)
     cfg.auto_sit = _env_bool("AUTO_SIT", True)
+    cfg.create_table_if_missing = _env_bool("CREATE_TABLE_IF_MISSING", True)
 
     cfg.engine_path = _env("ENGINE_PATH", cfg.engine_path)
+    cfg.engine_url = _env("ENGINE_URL", cfg.engine_url)
+    cfg.engine_sha256 = _env("ENGINE_SHA256", "")
     cfg.engine_variant = _env("ENGINE_VARIANT", "makruk")
     cfg.engine_threads = _env_int("ENGINE_THREADS", 1)
     cfg.engine_hash = _env_int("ENGINE_HASH", 64)

@@ -108,6 +108,28 @@ CHAT_READ_JS = r"""
 """
 
 
+
+ROOM_JS = r"""
+(function(){
+  var out = {room: null, tables: []};
+  var s = document.querySelector('select.selcsl');
+  if (s && s.selectedIndex >= 0 && s.options[s.selectedIndex]) {
+    var m = /^#(\d+)/.exec(s.options[s.selectedIndex].text || '');
+    if (m) out.room = m[1];
+  }
+  if (out.room === null) {
+    var m2 = /new game table #(\d+)/.exec(document.body.innerText || '');
+    if (m2) out.room = m2[1];
+  }
+  [...document.querySelectorAll('a')].forEach(function(a){
+    var mm = /^#(\d+)/.exec((a.innerText || '').trim());
+    if (mm) out.tables.push(mm[1]);
+  });
+  return JSON.stringify(out);
+})()
+"""
+
+
 class PlayOKSession:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -117,6 +139,7 @@ class PlayOKSession:
         self.lobby = None
         self.game = None
         self.table_id = str(cfg.table_id)
+        self.allow_create = bool(getattr(cfg, "create_table_if_missing", False))
 
     # ── lifecycle ────────────────────────────────────────────────────
     def start(self):
@@ -137,7 +160,7 @@ class PlayOKSession:
         self.lobby.goto(URL, timeout=60000)
         self.lobby.wait_for_selector("text=GUEST", timeout=40000)
         self._enter_room()
-        self.open_table(self.table_id)
+        self.open_table(self.table_id, allow_create=self.allow_create)
 
     def close(self):
         try:
@@ -222,23 +245,137 @@ class PlayOKSession:
         log.info("room ready: %s", self.game.title())
 
     # ── table ────────────────────────────────────────────────────────
-    def open_table(self, table_id: str):
+    def room_info(self) -> dict:
+        try:
+            raw = self.game.evaluate(ROOM_JS)
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            return data or {}
+        except Exception:
+            return {}
+
+    def _switch_room(self, room: str) -> bool:
+        """Change to the PlayOK room (e.g. 100 = chiangmai) via its selector."""
+        try:
+            res = self.game.evaluate("""
+            (room) => {
+              var s = document.querySelector('select.selcsl');
+              if (!s) return 'no-select';
+              var cur = s.options[s.selectedIndex];
+              if (cur && (cur.text || '').indexOf('#' + room) === 0) return 'already';
+              var opt = [...s.options].find(o => (o.text || '').indexOf('#' + room) === 0);
+              if (!opt) return 'no-option';
+              s.value = opt.value;
+              s.dispatchEvent(new Event('change', {bubbles: true}));
+              return 'switched';
+            }
+            """, room)
+            log.info("switch room #%s -> %s", room, res)
+            if res in ("switched", "already"):
+                end = time.time() + 4
+                while time.time() < end:
+                    if str(self.room_info().get("room") or "") == str(room):
+                        return True
+                    time.sleep(0.3)
+                return res == "switched"
+        except Exception as e:
+            log.debug("room switch failed: %s", e)
+        return False
+
+    def create_table(self) -> Optional[str]:
+        """Ask PlayOK to open a fresh table in the current room."""
+        try:
+            res = self.game.evaluate("""
+            () => {
+              var btns = [...document.querySelectorAll('button')].filter(function(b){
+                var r = b.getBoundingClientRect();
+                return r.width > 4 && r.height > 4 && !b.disabled;
+              });
+              var b = btns.find(x => /newtab|new table|new tab|new game|โต๊ะใหม่|เกมใหม่/i.test(
+                        (x.className || '') + ' ' + (x.innerText || '')));
+              if (!b) return 'none';
+              b.click();
+              return 'clicked:' + (b.innerText || '').trim().slice(0, 20);
+            }
+            """)
+            log.info("new table button -> %s", res)
+        except Exception as e:
+            log.debug("create_table failed: %s", e)
+            return None
+        end = time.time() + 5
+        while time.time() < end:
+            try:
+                h = (self.game.evaluate("location.hash") or "").lstrip("#")
+            except Exception:
+                h = ""
+            if h.isdigit():
+                return h
+            time.sleep(0.3)
+        return None
+
+    def open_table(self, table_id: str, allow_create: bool = False) -> bool:
         self.table_id = str(table_id).lstrip("#")
         log.info("opening table #%s", self.table_id)
+        # The room list must be loaded first (WebSocket connected); otherwise
+        # the "open table" request is dropped by the page.
+        for _ in range(30):
+            info = self.room_info()
+            if info.get("room"):
+                break
+            time.sleep(0.5)
+        else:
+            log.warning("PlayOK room list is not loaded yet — check the "
+                        "WebSocket connection (port 17003/443)")
+            return False
+
+        # A table can only be opened from its own room (#100..#199 -> room 100,
+        # #300..#399 -> room 300, ...).  The app starts in whatever room it
+        # likes, so switch to the right room first.
         try:
-            self.game.evaluate("() => { location.hash = ''; }")
+            room = str((int(self.table_id) // 100) * 100)
         except Exception:
-            pass
-        time.sleep(0.3)
-        self.game.evaluate("(t) => { location.hash = '#' + t; }", self.table_id)
-        end = time.time() + 10
-        while time.time() < end:
-            st = self.read_state()
-            if st.get("hasTable") and f"#{self.table_id}" in (st.get("title") or ""):
-                log.info("at table: %s", st.get("title"))
-                return True
-            time.sleep(0.4)
-        log.warning("table #%s did not open in time", self.table_id)
+            room = None
+        if room and str(self.room_info().get("room") or "") != room:
+            self._switch_room(room)
+
+        for attempt in range(4):
+            try:
+                if (self.game.evaluate("location.hash") or "") == f"#{self.table_id}":
+                    self.game.evaluate("() => { location.hash = ''; }")
+                    time.sleep(0.2)
+                self.game.evaluate("(t) => { location.hash = '#' + t; }",
+                                   self.table_id)
+            except Exception as e:
+                log.debug("hash set failed: %s", e)
+            end = time.time() + 2.5
+            while time.time() < end:
+                st = self.read_state()
+                if st.get("hasTable") and f"#{self.table_id}" in (st.get("title") or ""):
+                    log.info("at table: %s", st.get("title"))
+                    return True
+                time.sleep(0.3)
+            time.sleep(0.3)
+
+        # The table does not exist (nobody has created it yet).  Optionally
+        # ask PlayOK for a new table in this room.
+        if allow_create:
+            new_id = self.create_table()
+            if new_id:
+                log.warning("table #%s does not exist — PlayOK created table "
+                            "#%s in room %s instead", self.table_id, new_id, room)
+                end = time.time() + 5
+                while time.time() < end:
+                    st = self.read_state()
+                    if st.get("hasTable") and f"#{new_id}" in (st.get("title") or ""):
+                        self.table_id = new_id
+                        return True
+                    time.sleep(0.3)
+        st = self.read_state()
+        try:
+            body = (self.game.evaluate("document.body.innerText") or "")[:160].replace("\n", "|")
+        except Exception:
+            body = ""
+        log.warning("table #%s did not open in time (title=%r body=%s)",
+                    self.table_id, st.get("title"), body)
         return False
 
     # ── state ────────────────────────────────────────────────────────

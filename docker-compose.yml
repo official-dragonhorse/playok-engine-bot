@@ -4,7 +4,11 @@ services:
     restart: unless-stopped
     env_file: .env
     volumes:
-      # Put the engine binary (e.g. fairy-stockfish) in ./engine on the host
-      - ./engine:/app/engine:ro
-    # Playwright's chromium needs a bit of shared memory in some VPS setups
+      # Named volume: the bot downloads the engine here on first run, so no
+      # host bind mount is needed.  To use your own engine file instead,
+      # replace this with:  ./engine:/app/engine:ro
+      - engine-data:/app/engine
     shm_size: "512m"
+
+volumes:
+  engine-data:
