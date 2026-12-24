@@ -1,0 +1,10 @@
+services:
+  playok-bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      # Put the engine binary (e.g. fairy-stockfish) in ./engine on the host
+      - ./engine:/app/engine:ro
+    # Playwright's chromium needs a bit of shared memory in some VPS setups
+    shm_size: "512m"

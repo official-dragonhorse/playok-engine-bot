@@ -1,0 +1,3 @@
+Put the UCI engine binary here, e.g. fairy-stockfish (Linux x86-64 build).
+The container mounts this folder at /app/engine and ENGINE_PATH defaults to
+/app/engine/fairy-stockfish
