@@ -156,9 +156,6 @@ class PlayOKSession:
             viewport={"width": int(self.cfg.viewport_width),
                       "height": int(self.cfg.viewport_height)},
             user_agent=UA, locale="en-US")
-        self.lobby = self.ctx.new_page()
-        self.lobby.goto(URL, timeout=60000)
-        self.lobby.wait_for_selector("text=GUEST", timeout=40000)
         self._enter_room()
         self.open_table(self.table_id, allow_create=self.allow_create)
 
@@ -177,6 +174,33 @@ class PlayOKSession:
         self._pw = None
         self.game = None
 
+    ROOM_READY_JS = (
+        "!!(document.querySelector('select.selcsl') && "
+        "document.querySelectorAll('a').length > 3 && "
+        "document.querySelector('#appcont'))")
+
+    def _room_ready(self) -> bool:
+        try:
+            return bool(self.game.evaluate(self.ROOM_READY_JS))
+        except Exception:
+            return False
+
+    def _wait_room_ready(self, timeout: float = 40.0) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            if self._room_ready():
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _page_summary(self) -> str:
+        try:
+            title = self.game.title()
+            body = (self.game.evaluate("document.body.innerText") or "")
+            return f"title={title!r} body={body[:160]!r}"
+        except Exception as e:
+            return f"<unavailable: {e}>"
+
     def _enter_room(self):
         cfg = self.cfg
         if cfg.username and cfg.password:
@@ -185,64 +209,73 @@ class PlayOKSession:
                 return
             except Exception as e:
                 log.warning("login failed (%s) — falling back to guest", e)
-                self.lobby.goto(URL, timeout=60000)
-                self.lobby.wait_for_selector("text=GUEST", timeout=40000)
         self._guest()
 
     def _login(self):
-        page = self.lobby
+        page = self.ctx.new_page()
+        self.lobby = page
         log.info("logging in as %s", self.cfg.username)
-        btn = page.locator("button:has-text('LOG IN')").first
-        btn.click()
+        page.goto(URL, timeout=60000)
+        page.wait_for_selector("input[name='username'], text=GUEST", timeout=40000)
+        page.locator("button:has-text('LOG IN')").first.click()
         page.wait_for_selector("input[name='username']", timeout=15000)
         page.fill("input[name='username']", self.cfg.username)
         page.fill("input[name='pw']", self.cfg.password)
         page.locator("form[name='f'] button, button:has-text('log in >')").first.click()
         page.wait_for_load_state("domcontentloaded")
         time.sleep(3)
-        # after login, open the room: the page may show an ENTER/PLAY button
-        # or reload straight into the app.
-        if not self._is_room_page(page):
-            for sel in ("button:has-text('PLAY')", "button:has-text('ENTER')",
-                        "a:has-text('PLAY')"):
-                try:
-                    if page.locator(sel).count():
-                        with self.ctx.expect_page(timeout=15000) as info:
-                            page.locator(sel).first.click()
-                        self.game = info.value
-                        break
-                except Exception:
-                    continue
-        if self.game is None:
-            self._guest()
-
-    @staticmethod
-    def _is_room_page(page) -> bool:
-        try:
-            return bool(page.evaluate(
-                "!!(document.querySelector('#appcont') && "
-                "(document.querySelector('.bcont') || document.querySelectorAll('a').length > 8))"))
-        except Exception:
-            return False
+        # The login may land directly in the room app; otherwise open it via
+        # the guest-style room page (the session cookie is kept).
+        self.game = page
+        if self._wait_room_ready(15):
+            log.info("room ready (logged in as %s)", self.cfg.username)
+            return
+        log.info("login page is not the room yet (%s) — opening the room",
+                 self._page_summary())
+        page.goto(URL, timeout=60000)
+        if not self._wait_room_ready(25):
+            raise RuntimeError("room did not load after login: "
+                               + self._page_summary())
+        log.info("room ready (logged in as %s)", self.cfg.username)
 
     def _guest(self):
-        log.info("entering PlayOK as guest")
-        page = self.lobby
+        # 1) Cookie method: no popup required, reliable in headless containers.
+        log.info("entering PlayOK as guest (cookie)")
         try:
+            self.ctx.add_cookies([
+                {"name": "kguest", "value": "1", "domain": ".playok.com", "path": "/"},
+                {"name": "kbexp", "value": "0", "domain": ".playok.com", "path": "/"},
+                {"name": "kbeta", "value": "mk", "domain": ".playok.com", "path": "/"},
+            ])
+            self.game = self.ctx.new_page()
+            self.game.goto(URL, timeout=60000)
+            if self._wait_room_ready(35):
+                log.info("room ready (guest)")
+                time.sleep(0.8)
+                return
+            log.warning("room app did not load with the guest cookie: %s",
+                        self._page_summary())
+        except Exception as e:
+            log.warning("guest cookie login failed: %s", e)
+
+        # 2) Classic GUEST button + popup.
+        log.info("entering PlayOK as guest (GUEST button)")
+        try:
+            page = self.ctx.new_page()
+            page.goto(URL, timeout=60000)
+            page.wait_for_selector("text=GUEST", timeout=40000)
             with self.ctx.expect_page(timeout=20000) as info:
                 page.locator("button:has-text('GUEST'), a:has-text('GUEST')").first.click()
             self.game = info.value
             self.game.wait_for_load_state("domcontentloaded")
-        except Exception:
-            # popup blocked: try the current page (it may have navigated)
-            self.game = page
-        # wait for the room UI
-        for _ in range(40):
-            if self._is_room_page(self.game):
-                break
-            time.sleep(0.5)
-        time.sleep(1.5)
-        log.info("room ready: %s", self.game.title())
+            if self._wait_room_ready(35):
+                log.info("room ready (guest popup)")
+                time.sleep(0.8)
+                return
+            log.warning("guest popup did not reach the room: %s",
+                        self._page_summary())
+        except Exception as e:
+            log.warning("guest popup login failed: %s", e)
 
     # ── table ────────────────────────────────────────────────────────
     def room_info(self) -> dict:
@@ -316,15 +349,19 @@ class PlayOKSession:
         self.table_id = str(table_id).lstrip("#")
         log.info("opening table #%s", self.table_id)
         # The room list must be loaded first (WebSocket connected); otherwise
-        # the "open table" request is dropped by the page.
-        for _ in range(30):
+        # the "open table" request is dropped by the page.  Connecting can
+        # take a while: the page tries wss:17003, then wss:443, then https.
+        end = time.time() + 45
+        info = {}
+        while time.time() < end:
             info = self.room_info()
             if info.get("room"):
                 break
             time.sleep(0.5)
-        else:
-            log.warning("PlayOK room list is not loaded yet — check the "
-                        "WebSocket connection (port 17003/443)")
+        if not info.get("room"):
+            log.warning("PlayOK room list is not loaded yet — the page could "
+                        "not reach the PlayOK WebSocket (ports 17003/443). "
+                        "%s", self._page_summary())
             return False
 
         # A table can only be opened from its own room (#100..#199 -> room 100,
