@@ -67,6 +67,7 @@ class Config:
     auto_start: bool = True
     auto_sit: bool = True
     create_table_if_missing: bool = True
+    allow_guest: bool = False
     # ── Engine ────────────────────────────────────────────────────────
     engine_path: str = "/app/engine/fairy-stockfish"
     # Downloaded automatically on first run when ENGINE_PATH does not exist.
@@ -113,6 +114,7 @@ def load_config() -> Config:
     cfg.auto_start = _env_bool("AUTO_START", True)
     cfg.auto_sit = _env_bool("AUTO_SIT", True)
     cfg.create_table_if_missing = _env_bool("CREATE_TABLE_IF_MISSING", True)
+    cfg.allow_guest = _env_bool("ALLOW_GUEST", False)
 
     cfg.engine_path = _env("ENGINE_PATH", cfg.engine_path)
     cfg.engine_url = _env("ENGINE_URL", cfg.engine_url)

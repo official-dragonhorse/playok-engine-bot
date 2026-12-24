@@ -130,6 +130,10 @@ ROOM_JS = r"""
 """
 
 
+class LoginError(RuntimeError):
+    """Raised when the PlayOK account login fails (fatal, do not retry)."""
+
+
 class PlayOKSession:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -204,39 +208,98 @@ class PlayOKSession:
     def _enter_room(self):
         cfg = self.cfg
         if cfg.username and cfg.password:
-            try:
-                self._login()
-                return
-            except Exception as e:
-                log.warning("login failed (%s) — falling back to guest", e)
-        self._guest()
+            self._login()
+            return
+        if getattr(cfg, "allow_guest", False):
+            self._guest()
+            return
+        raise LoginError(
+            "PLAYOK_USER and PLAYOK_PASS must be set — the bot now sits with "
+            "a PlayOK account login (set ALLOW_GUEST=true only if you really "
+            "want guest mode)")
 
     def _login(self):
         page = self.ctx.new_page()
         self.lobby = page
         log.info("logging in as %s", self.cfg.username)
+        # These cookies normally make the page after a successful login land
+        # straight in the Makruk room.
+        try:
+            self.ctx.add_cookies([
+                {"name": "kbexp", "value": "0", "domain": ".playok.com", "path": "/"},
+                {"name": "kbeta", "value": "mk", "domain": ".playok.com", "path": "/"},
+            ])
+        except Exception:
+            pass
         page.goto(URL, timeout=60000)
-        page.wait_for_selector("input[name='username'], text=GUEST", timeout=40000)
-        page.locator("button:has-text('LOG IN')").first.click()
-        page.wait_for_selector("input[name='username']", timeout=15000)
+        page.wait_for_selector("input[name='username']", state="attached",
+                               timeout=40000)
+        if not page.locator("input[name='username']").first.is_visible():
+            try:
+                page.locator("button:has-text('LOG IN')").first.click()
+            except Exception:
+                pass
+        page.wait_for_selector("input[name='username']", state="visible",
+                               timeout=10000)
         page.fill("input[name='username']", self.cfg.username)
         page.fill("input[name='pw']", self.cfg.password)
-        page.locator("form[name='f'] button, button:has-text('log in >')").first.click()
+        try:
+            page.locator("button:has-text('log in >')").first.click(timeout=5000)
+        except Exception:
+            page.locator("form[name='f']").first.evaluate("f => f.submit()")
         page.wait_for_load_state("domcontentloaded")
-        time.sleep(3)
-        # The login may land directly in the room app; otherwise open it via
-        # the guest-style room page (the session cookie is kept).
+        time.sleep(2.5)
+
         self.game = page
-        if self._wait_room_ready(15):
+        low = ""
+        try:
+            low = (page.inner_text("body") or "").lower()
+        except Exception:
+            pass
+        if "wrong username or password" in low or "invalid password" in low \
+                or "incorrect" in low and "password" in low:
+            raise LoginError("PlayOK login failed: wrong username or password")
+        if "captcha" in low or "recaptcha" in low:
+            raise LoginError("PlayOK login needs a captcha — cannot log in "
+                             "automatically: " + self._page_summary())
+        log.info("login submitted: %s", self._page_summary())
+
+        if self._wait_room_ready(10):
             log.info("room ready (logged in as %s)", self.cfg.username)
             return
-        log.info("login page is not the room yet (%s) — opening the room",
-                 self._page_summary())
-        page.goto(URL, timeout=60000)
-        if not self._wait_room_ready(25):
-            raise RuntimeError("room did not load after login: "
-                               + self._page_summary())
-        log.info("room ready (logged in as %s)", self.cfg.username)
+
+        # Logged in, but the page is a lobby: load the room page (the session
+        # cookie is in this browser context, so the server recognises us).
+        try:
+            page.goto(URL, timeout=60000)
+            if self._wait_room_ready(30):
+                log.info("room ready (logged in as %s)", self.cfg.username)
+                return
+        except Exception as e:
+            log.debug("room reload failed: %s", e)
+
+        # Some accounts get a lobby with a "play/enter" button; try it.
+        for label in ("PLAY", "ENTER", "ROOM", "START"):
+            try:
+                loc = page.locator(
+                    f"button:has-text('{label}'), a:has-text('{label}')")
+                if loc.count() == 0:
+                    continue
+                try:
+                    with self.ctx.expect_page(timeout=8000) as info:
+                        loc.first.click(timeout=5000)
+                    self.game = info.value
+                    self.game.wait_for_load_state("domcontentloaded")
+                except Exception:
+                    self.game = page
+                if self._wait_room_ready(15):
+                    log.info("room ready (logged in as %s)", self.cfg.username)
+                    return
+            except Exception:
+                continue
+
+        raise LoginError("logged in but the Makruk room did not open: "
+                         + self._page_summary())
 
     def _guest(self):
         # 1) Cookie method: no popup required, reliable in headless containers.

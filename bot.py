@@ -24,7 +24,7 @@ from chat_ai import (GameContext, build_user_content, call_deepseek,
 from config import load_config
 from engine import Analysis, Engine, ensure_engine
 from makruk_state import (MakrukBoard, algebraic_to_square, square_to_algebraic)
-from playok import PlayOKSession
+from playok import LoginError, PlayOKSession
 
 log = logging.getLogger("bot")
 
@@ -158,7 +158,12 @@ class Bot:
         self.engine.start()
         if not self.cfg.deepseek_api_key:
             log.warning("DEEPSEEK_API_KEY not set — chat answers will be skipped")
-        self._connect()
+        try:
+            self._connect()
+        except LoginError as e:
+            log.error("❌ %s", e)
+            self.engine.stop()
+            raise SystemExit(3)
         while True:
             try:
                 self.tick()
@@ -169,6 +174,10 @@ class Bot:
                 time.sleep(1.5)
                 try:
                     self._connect()
+                except LoginError as e2:
+                    log.error("❌ %s", e2)
+                    self.engine.stop()
+                    raise SystemExit(3)
                 except Exception as e2:
                     log.error("reconnect failed: %s", e2)
                     time.sleep(5)
