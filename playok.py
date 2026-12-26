@@ -505,9 +505,18 @@ class PlayOKSession:
             time.sleep(0.3)
         return None
 
-    def open_table(self, table_id: str, allow_create: bool = False) -> bool:
-        self.table_id = str(table_id).lstrip("#")
-        log.info("opening table #%s", self.table_id)
+    def open_table(self, table_id: str, allow_create: bool = False,
+                   quiet: bool = False, attempts: int = 4) -> bool:
+        """Open ``table_id`` in its room; optionally create one if missing.
+
+        ``quiet`` suppresses the "did not open in time" warning (used while
+        the bot is patiently waiting for its own table to reappear) and
+        ``attempts`` limits how many hash attempts are made.
+        """
+        table_id = str(table_id).lstrip("#")
+        if table_id != self.table_id or not quiet:
+            log.info("opening table #%s", table_id)
+        self.table_id = table_id
         # The room list must be loaded first (WebSocket connected); otherwise
         # the "open table" request is dropped by the page.  Connecting can
         # take a while: the page tries wss:17003, then wss:443, then https.
@@ -535,7 +544,7 @@ class PlayOKSession:
         if room and str(self.room_info().get("room") or "") != room:
             self._switch_room(room)
 
-        for attempt in range(4):
+        for attempt in range(max(1, int(attempts))):
             try:
                 if (self.game.evaluate("location.hash") or "") == f"#{self.table_id}":
                     self.game.evaluate("() => { location.hash = ''; }")
@@ -554,6 +563,24 @@ class PlayOKSession:
                 time.sleep(0.3)
             time.sleep(0.3)
 
+        # The table did not open.  Before assuming it is missing, check the
+        # room list: a table that is listed there exists, it just did not
+        # open in time (slow page) — never create a new table in that case.
+        if allow_create:
+            listed = False
+            try:
+                ri = self.room_info()
+                if not room or str(ri.get("room") or "") == str(room):
+                    listed = str(self.table_id) in [str(x) for x in
+                                                    (ri.get("tables") or [])]
+            except Exception:
+                listed = False
+            if listed:
+                log.info("table #%s exists (listed in room %s) but did not "
+                         "open in time — not creating a new table",
+                         self.table_id, room)
+                allow_create = False
+
         # The table does not exist (nobody has created it yet).  Optionally
         # ask PlayOK for a new table in this room.
         if allow_create:
@@ -561,14 +588,20 @@ class PlayOKSession:
             if new_id:
                 log.warning("table #%s does not exist — PlayOK created table "
                             "#%s in room %s instead", self.table_id, new_id, room)
+                # create_table() already navigated the page to #new_id, so
+                # from now on this is our table even if the title takes a
+                # moment to update.
+                self.table_id = new_id
                 end = time.time() + 5
                 while time.time() < end:
                     self._beat()
                     st = self.read_state()
                     if st.get("hasTable") and f"#{new_id}" in (st.get("title") or ""):
-                        self.table_id = new_id
                         return True
                     time.sleep(0.3)
+                return True
+        if quiet:
+            return False
         st = self.read_state()
         try:
             body = (self.game.evaluate("document.body.innerText") or "")[:160].replace("\n", "|")

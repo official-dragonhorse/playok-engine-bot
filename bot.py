@@ -258,6 +258,12 @@ class Bot:
         self._my_turn_flag = False
         self._opp_turn_flag = False
         self._need_reload = False
+        # Table binding: False until the bot is at its table (or has created
+        # the table at startup because TABLE_ID was missing).  Once bound,
+        # with STAY_AT_TABLE=true the bot never creates or joins another
+        # table by itself.
+        self._table_locked = False
+        self._gone_log_at = 0.0
         # Pending move bookkeeping.  A move is attempted once per board
         # position and retried (same position, still our turn) if the clicks
         # did not register — PlayOK sometimes misses clicks on a slow or busy
@@ -337,6 +343,19 @@ class Bot:
         threading.Thread(target=loop, name="watchdog", daemon=True).start()
 
     # ── connection ───────────────────────────────────────────────────
+    def _lock_table(self, s=None):
+        """Bind the bot to its current table (no auto-create / auto-switch)."""
+        if not self._table_locked:
+            self._table_locked = True
+            log.info("bound to table #%s — the bot will stay at this table "
+                     "(never creates or joins another table by itself)",
+                     self.table_id)
+        if s is not None and self.cfg.stay_at_table:
+            try:
+                s.allow_create = False
+            except Exception:
+                pass
+
     def _connect(self):
         self._beat()
         if self.session:
@@ -346,9 +365,20 @@ class Bot:
                 pass
         self._beat()
         self.session = PlayOKSession(self.cfg)
+        # Reconnects must go back to the table we are bound to (which may be
+        # a table PlayOK created at startup), not to the original TABLE_ID.
+        self.session.table_id = self.table_id
         self.session.keepalive = self._beat
+        if self._table_locked:
+            self._lock_table(self.session)
         self.session.start()
-        self.table_id = self.session.table_id
+        new_id = str(self.session.table_id).lstrip("#")
+        if new_id != self.table_id:
+            log.warning("table #%s was missing — PlayOK created table #%s "
+                        "instead; staying at #%s for this run",
+                        self.table_id, new_id, new_id)
+            self.table_id = new_id
+            self._lock_table(self.session)
         self.my_seat = None
         self.my_name = (self.cfg.username or "").strip()
         self.chat_mark = None
@@ -461,6 +491,11 @@ class Bot:
             log.warning("resyncing the PlayOK page (fresh WebSocket)…")
             if not s.reload():
                 raise RuntimeError("page reload failed")
+            if s.table_id != self.table_id:
+                log.warning("page reload moved to table #%s (was #%s)",
+                            s.table_id, self.table_id)
+                self.table_id = s.table_id
+                self._lock_table(s)
             self._reset_game_state()
             self.my_seat = None
             self.my_name = (self.cfg.username or "").strip()
@@ -481,15 +516,33 @@ class Bot:
             now = time.time()
             if now - self.last_open_at > 6:
                 self.last_open_at = now
-                if s.open_table(self.table_id,
-                                allow_create=self.cfg.create_table_if_missing):
+                # Only a bot that has not been at its table yet (startup) may
+                # ask PlayOK to create a missing table.  Once bound, the bot
+                # waits for its own table to reappear instead of wandering
+                # off to a freshly created / different table.
+                allow = self.cfg.create_table_if_missing and \
+                    (not self._table_locked or not self.cfg.stay_at_table)
+                opened = s.open_table(self.table_id, allow_create=allow,
+                                      quiet=self._table_locked,
+                                      attempts=4 if not self._table_locked else 2)
+                if opened:
                     if s.table_id != self.table_id:
                         log.warning("table #%s does not exist — now at the "
                                     "new table #%s created in the room",
                                     self.table_id, s.table_id)
                         self.table_id = s.table_id
+                    self._lock_table(s)
+                    self._gone_log_at = 0.0
+                elif self._table_locked and self.cfg.stay_at_table \
+                        and now - self._gone_log_at > 30:
+                    self._gone_log_at = now
+                    log.warning("table #%s is not available right now — "
+                                "waiting for it to come back (not joining "
+                                "any other table)", self.table_id)
             self._beat()
             return
+        if not self._table_locked:
+            self._lock_table(s)
         players = state.get("players") or []
         if self.my_seat is not None:
             nm = ""

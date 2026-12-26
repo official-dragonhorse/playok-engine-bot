@@ -67,6 +67,11 @@ class Config:
     auto_start: bool = True
     auto_sit: bool = True
     create_table_if_missing: bool = True
+    # True: once the bot is at its table it never creates / joins another
+    # table by itself — if the table disappears it waits for it to come back.
+    # False: old behaviour (a new table is created whenever TABLE_ID is
+    # missing, and the bot moves there).
+    stay_at_table: bool = True
     allow_guest: bool = False
     # ── Engine ────────────────────────────────────────────────────────
     engine_path: str = "/app/engine/fairy-stockfish"
@@ -121,6 +126,7 @@ def load_config() -> Config:
     cfg.auto_start = _env_bool("AUTO_START", True)
     cfg.auto_sit = _env_bool("AUTO_SIT", True)
     cfg.create_table_if_missing = _env_bool("CREATE_TABLE_IF_MISSING", True)
+    cfg.stay_at_table = _env_bool("STAY_AT_TABLE", True)
     cfg.allow_guest = _env_bool("ALLOW_GUEST", False)
 
     cfg.engine_path = _env("ENGINE_PATH", cfg.engine_path)
