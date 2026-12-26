@@ -25,7 +25,8 @@ from chat_ai import (GameContext, build_user_content, call_deepseek,
                      classify, describe_pv, fmt_eval, is_thai, score_to_white)
 from config import load_config
 from engine import Analysis, Engine, ensure_engine
-from makruk_state import (MakrukBoard, algebraic_to_square, square_to_algebraic)
+from makruk_state import (STARTING_FEN, MakrukBoard, algebraic_to_square,
+                          square_to_algebraic)
 from playok import LoginError, PlayOKSession, kill_browser_processes
 
 log = logging.getLogger("bot")
@@ -112,6 +113,89 @@ def _diff_mover(old: MakrukBoard, new: MakrukBoard) -> Optional[str]:
     return None
 
 
+STARTING_PLACEMENT = STARTING_FEN.split()[0]
+
+
+def diff_to_uci(old: MakrukBoard, new: MakrukBoard) -> Optional[str]:
+    """Derive the UCI move (e.g. ``g1e2``) that turns ``old`` into ``new``.
+
+    Works for normal moves, captures and pawn promotions (a white pawn
+    reaching rank 6 becomes a met ``M``; black pawns likewise become ``m``).
+    Returns None when the difference is not exactly one unambiguous move.
+    """
+    try:
+        removed, appeared = [], []
+        for i in range(64):
+            a, b = old.board[i], new.board[i]
+            if a != b:
+                if a is not None:
+                    removed.append((i, a))
+                if b is not None:
+                    appeared.append((i, b))
+        if len(appeared) != 1:
+            return None
+        ti, tp = appeared[0]
+        cands = []
+        for fi, fp in removed:
+            if fi == ti:
+                continue                    # piece captured on the destination
+            if fp == tp:
+                cands.append(fi)
+            elif fp.upper() == "P" and tp.upper() == "M" \
+                    and fp.isupper() == tp.isupper():
+                cands.append(fi)            # pawn promotion to met
+        if len(cands) != 1:
+            return None
+        return square_to_algebraic(cands[0]) + square_to_algebraic(ti)
+    except Exception:
+        return None
+
+
+def apply_uci_raw(board: MakrukBoard, uci: str) -> bool:
+    """Apply a UCI move to ``board`` (no legality check, validates the piece).
+
+    Used to replay the game's move history and to reconstruct an opponent
+    reply that arrived in the same poll interval as our own move.
+    """
+    try:
+        uci = (uci or "").strip()
+        if len(uci) < 4:
+            return False
+        frm = algebraic_to_square(uci[0:2])
+        to = algebraic_to_square(uci[2:4])
+        piece = board.board[frm]
+        if not piece or piece.isupper() != (board.side_to_move == "w"):
+            return False
+        occ = board.board[to]
+        if occ is not None and occ.isupper() == piece.isupper():
+            return False
+        board.board[to] = piece
+        board.board[frm] = None
+        if piece.upper() == "P":
+            promote_rank = 5 if piece.isupper() else 2
+            if to // 8 == promote_rank:
+                board.board[to] = "M" if piece.isupper() else "m"
+        board.side_to_move = "b" if board.side_to_move == "w" else "w"
+        return True
+    except Exception:
+        return False
+
+
+def replay_uci_moves(moves: List[str], fen: str) -> bool:
+    """True when ``moves`` (from the initial position) reach ``fen``."""
+    try:
+        board = MakrukBoard()
+        for m in moves:
+            if not apply_uci_raw(board, m):
+                return False
+        want = (fen or "").split()
+        got = board.get_fen().split()
+        return bool(want) and want[0] == got[0] \
+            and (len(want) < 2 or want[1] == got[1])
+    except Exception:
+        return False
+
+
 def parse_clock(clock: str) -> Optional[int]:
     """Parse "10:00" / "0:07" into seconds."""
     try:
@@ -139,7 +223,15 @@ class Bot:
         self.have_board = False
         self.last_board_key = None
         self.last_moved_key = None
-        self.moves: List[str] = []
+        self.moves: List[str] = []            # human-readable (Thai) moves
+        # UCI move history of the current game, from the initial position.
+        # Sent to the engine as "position fen <start> moves ..." so it sees
+        # the real game history (repetition / counting rules) instead of
+        # only the current placement.  history_ok is False when the history
+        # is unknown or inconsistent (e.g. joined mid-game) -> plain FEN.
+        self.uci_history: List[str] = []
+        self.history_ok = False
+        self._last_move_uci = ""              # our last move that landed
         self.last_eval: Optional[Dict] = None
         self.greeted = set()
         # Our own PlayOK name is known from the login before we even sit;
@@ -203,6 +295,9 @@ class Bot:
         self._opp_turn_flag = False
         self.have_board = False
         self.moves = []
+        self.uci_history = []
+        self.history_ok = False
+        self._last_move_uci = ""
 
     def _start_watchdog(self):
         if self._watchdog_started:
@@ -579,12 +674,14 @@ class Bot:
         else:
             snapshot.side_to_move = (self.my_color if self._my_turn_flag else
                                      ("b" if self.my_color == "w" else "w"))
+        hist = list(self.uci_history) if self.history_ok else None
         threading.Thread(target=self._chat_worker,
                          args=(sender, text, kind, snapshot,
-                               list(self.moves[-10:]), self.last_eval),
+                               list(self.moves[-10:]), self.last_eval, hist),
                          daemon=True).start()
 
-    def _chat_worker(self, sender, text, kind, snapshot, moves, last_eval):
+    def _chat_worker(self, sender, text, kind, snapshot, moves, last_eval,
+                     hist=None):
         with self.sem:
             try:
                 fen = snapshot.get_fen() if any(snapshot.board) else ""
@@ -592,7 +689,11 @@ class Bot:
                 if kind in ("hint", "eval") and fen:
                     ms = (self.cfg.hint_think_ms if kind == "hint"
                           else self.cfg.eval_think_ms)
-                    an = self.engine.analyse(fen, ms, new_game=False)
+                    if hist is not None and not replay_uci_moves(hist, fen):
+                        hist = None
+                    an = self.engine.analyse(fen, ms, new_game=False,
+                                             moves=hist,
+                                             start_fen=STARTING_FEN)
                     sc, mt = score_to_white(fen, an.score, an.mate)
                     ctx.eval_score, ctx.eval_mate, ctx.eval_depth = sc, mt, an.depth
                     lang = "th" if is_thai(text) else "en"
@@ -672,7 +773,8 @@ class Bot:
         if self._pregame(state):
             self._my_turn_flag = False
             self._opp_turn_flag = False
-            if self.have_board or self.last_board_key is not None:
+            if self.have_board or self.last_board_key is not None \
+                    or self.uci_history or self.history_ok:
                 self._reset_game_state()
             return
         key = tuple(sorted((int(p["c"]), int(p["r"]), int(p["i"]))
@@ -719,12 +821,52 @@ class Bot:
         # ── the board changed: rebuild our model of the position ─────
         new_board = board_from_pieces(pieces, self.my_color)
         mover = _diff_mover(self.board, new_board) if self.have_board else None
-        if self.have_board:
+        fresh_start = new_board.get_fen().split()[0] == STARTING_PLACEMENT
+        if fresh_start:
+            # A new game starts from the initial position: start a fresh
+            # UCI move history (repetition history starts over too).
+            if self.uci_history:
+                log.info("new game detected — move history reset "
+                         "(previous game had %d moves)", len(self.uci_history))
+            self.uci_history = []
+            self.history_ok = True
+            self.moves = []
+            self._last_move_uci = ""
+        elif self.have_board:
             mv = describe_diff(self.board, new_board)
             if mv:
                 self.moves.append(mv)
                 self.moves = self.moves[-40:]
                 log.info("move played: %s", mv)
+            du = diff_to_uci(self.board, new_board)
+            extra: List[str] = []
+            if not du and self._last_move_uci \
+                    and self.last_moved_key == self.last_board_key:
+                # Our move and the opponent's instant reply both arrived
+                # between two polls: apply our known move first, then decode
+                # the opponent's reply from the remaining difference.
+                mid = self.board.copy()
+                if apply_uci_raw(mid, self._last_move_uci):
+                    du = diff_to_uci(mid, new_board)
+                    if du:
+                        extra = [self._last_move_uci]
+                        log.debug("decoded two plies at once: %s + %s",
+                                  self._last_move_uci, du)
+            if self.history_ok:
+                if du:
+                    self.uci_history.extend(extra)
+                    self.uci_history.append(du)
+                else:
+                    log.warning("could not decode the last move from the board"
+                                " (%s) — the engine will get the position "
+                                "without move history", mv or "multi-square change")
+                    self.uci_history = []
+                    self.history_ok = False
+        else:
+            # first board seen this game, but not the initial position
+            # (we joined/reloaded in the middle of a game): history unknown
+            self.uci_history = []
+            self.history_ok = False
         if my_turn:
             stm = self.my_color
         elif opp_turn:
@@ -763,6 +905,19 @@ class Bot:
         self._turn_since = now
         self._perform_move(state, players, key)
 
+    def _history_for(self, fen: str) -> Optional[List[str]]:
+        """The game's UCI move list if it provably replays to ``fen``."""
+        if not self.history_ok:
+            return None
+        if replay_uci_moves(self.uci_history, fen):
+            return list(self.uci_history)
+        log.warning("move history (%d moves) does not replay to the current "
+                    "position — falling back to position-only search",
+                    len(self.uci_history))
+        self.uci_history = []
+        self.history_ok = False
+        return None
+
     def _perform_move(self, state, players, key):
         new_board = self.board
         movetime, remaining = self._movetime(players)
@@ -772,6 +927,8 @@ class Bot:
         retry = bool(uci)
         an = Analysis()
         sc = mt = None
+        fen = new_board.get_fen()
+        hist = self._history_for(fen)
         if not uci:
             if not urgent:
                 t0 = time.time()
@@ -779,8 +936,10 @@ class Bot:
                 if remaining is not None:
                     hard = max(0.8, min(hard, remaining - 0.8))
                 for attempt in range(2):
-                    an = self.engine.analyse(new_board.get_fen(), movetime,
-                                             new_game=False, hard_timeout=hard)
+                    an = self.engine.analyse(
+                        fen, movetime, new_game=(hist == []),
+                        hard_timeout=hard, moves=hist,
+                        start_fen=STARTING_FEN)
                     if an.best and self._legal_uci(new_board, an.best):
                         uci = an.best[:4]
                         break
@@ -805,7 +964,7 @@ class Bot:
                 log.warning("engine unavailable — fallback legal move %s", uci)
                 self.engine.restart()
             else:
-                sc, mt = score_to_white(new_board.get_fen(), an.score, an.mate)
+                sc, mt = score_to_white(fen, an.score, an.mate)
                 self.last_eval = {"score": sc, "mate": mt, "depth": an.depth}
             self._pending_uci = uci      # reuse if a retry is needed
         else:
@@ -826,13 +985,16 @@ class Bot:
         else:
             s_cell = (7 - fc, fr)
             d_cell = (7 - tc, tr)
+        hist_txt = ("%d moves" % len(hist)) if hist is not None else "position only"
         if retry:
             log.info("playing %s (retry, clock %ss)", uci, remaining)
         elif used_fallback:
-            log.info("playing %s (fallback, %d ms)", uci, movetime)
+            log.info("playing %s (fallback, %d ms, %s)", uci, movetime,
+                     hist_txt)
         else:
-            log.info("playing %s  (eval %s, depth %s, %d ms, clock %ss)",
-                     uci, fmt_eval(sc, mt), an.depth, movetime, remaining)
+            log.info("playing %s  (eval %s, depth %s, %d ms, clock %ss, %s)",
+                     uci, fmt_eval(sc, mt), an.depth, movetime, remaining,
+                     hist_txt)
         self._last_attempt_at = time.time()
         self.session.click_cell(state, s_cell[0], s_cell[1])
         time.sleep(0.12)
@@ -866,6 +1028,7 @@ class Bot:
         else:
             self._move_retries = 0
             self.last_moved_key = key
+            self._last_move_uci = uci
             self._pending_key = None
             self._pending_uci = ""
 

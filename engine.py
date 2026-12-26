@@ -199,10 +199,37 @@ class Engine:
             self._restart_locked()
 
     # ── search ───────────────────────────────────────────────────────
+    @staticmethod
+    def position_command(fen: str, moves: Optional[List[str]] = None,
+                         start_fen: str = "") -> str:
+        """Build the UCI ``position`` command.
+
+        When the full move list of the game is known (``moves`` is not None)
+        it is sent as ``position fen <start_fen> moves <m1> <m2> ...`` so the
+        engine has the real game history (repetition detection, 50-move /
+        counting rules) instead of only the current placement.  Otherwise
+        the plain ``position fen <fen>`` fallback is used.
+        """
+        if moves is not None:
+            ms = " ".join(m for m in moves if m)
+            if start_fen:
+                return (f"position fen {start_fen} moves {ms}" if ms
+                        else f"position fen {start_fen}")
+            return f"position startpos moves {ms}" if ms else "position startpos"
+        return f"position fen {fen}"
+
     def analyse(self, fen: str, movetime_ms: int,
                 new_game: bool = False,
-                hard_timeout: float = 0.0) -> Analysis:
-        """Search ``fen`` for ``movetime_ms`` and return the best move + eval.
+                hard_timeout: float = 0.0,
+                moves: Optional[List[str]] = None,
+                start_fen: str = "") -> Analysis:
+        """Search for ``movetime_ms`` and return the best move + eval.
+
+        ``fen`` is the current position.  If the game's move history is
+        known, pass it as ``moves`` (UCI strings from ``start_fen``, or from
+        the standard start position when ``start_fen`` is empty) and the
+        engine gets ``position fen <start_fen> moves <history>``; otherwise
+        only ``position fen <fen>`` is sent.
 
         An ``isready``/``readyok`` barrier is placed before every search so
         output from an older search (e.g. a late ``bestmove`` after a
@@ -220,7 +247,7 @@ class Engine:
                     self._new_game()
                 limit = float(hard_timeout) if hard_timeout and hard_timeout > 0 \
                     else movetime_ms / 1000.0 + 8.0
-                self._send(f"position fen {fen}")
+                self._send(self.position_command(fen, moves, start_fen))
                 self._send("isready")
                 self._read_until(lambda l: l.strip() == "readyok",
                                  min(15.0, max(0.8, limit)))
