@@ -113,6 +113,85 @@ CHAT_READ_JS = r"""
 
 
 
+# The table's settings panel (chat/history/users/settings tabs in the table
+# view) has two selects:
+#   * "ttype": public / 1200+ / 1350+ / ... / private  (visibility + rating limit)
+#   * "tg"   : 3 / 5 / 7 / 10 / 15 / 20 / 30           (time control, minutes)
+# They are enabled only for the player who controls the table (its creator /
+# owner); for everybody else they show the table's real values but are
+# disabled.  Changing a select and firing "change" is exactly what PlayOK's
+# own UI does (it sends [82, tableId, value] with the option name).
+OPTIONS_READ_JS = r"""
+(tid) => {
+  const out = {ok: false, tg: null, ttype: null, tg_enabled: false,
+               ttype_enabled: false, row_time: null, players: []};
+  const texts = (el) => [...el.options].map(o => o.text);
+  const sels = [...document.querySelectorAll('select')];
+  let tt = null, tg = null;
+  for (const el of sels) {
+    const t = texts(el);
+    if (!tt && t.includes('public') && t.includes('private')) tt = el;
+    if (!tg && t.includes('3') && t.includes('10') && t.includes('30') && t.length <= 10) tg = el;
+  }
+  if (tt) {
+    out.ttype = tt.options[tt.selectedIndex] ? tt.options[tt.selectedIndex].text : null;
+    out.ttype_enabled = !tt.disabled;
+  }
+  if (tg) {
+    out.tg = tg.options[tg.selectedIndex] ? tg.options[tg.selectedIndex].text : null;
+    out.tg_enabled = !tg.disabled;
+  }
+  out.ok = !!(tt && tg);
+  if (tid) {
+    // the room list is still in the page DOM (hidden) and stays live: its
+    // row for our table has the server-side time control and player ratings
+    for (const a of document.querySelectorAll('a')) {
+      const tn = a.querySelector('.tnum');
+      if (!tn || tn.innerText.trim() !== '#' + tid) continue;
+      const tp = a.querySelector('.tpar1');
+      if (tp) out.row_time = tp.innerText.trim();
+      for (const cell of a.querySelectorAll('.tplbl > div')) {
+        const rn = cell.querySelector('.tplrn');
+        const rating = rn ? rn.innerText.trim() : '';
+        const full = (cell.innerText || '').replace(/\s+/g, ' ').trim();
+        const name = (rating && full.slice(-rating.length) === rating)
+          ? full.slice(0, -rating.length).trim() : full;
+        if (!name || name === '\u2013' || /^\d+m$/.test(name)) continue;
+        out.players.push({name: name, rating: rating});
+        if (out.players.length >= 4) break;
+      }
+      break;
+    }
+  }
+  return JSON.stringify(out);
+}
+"""
+
+OPTIONS_SET_JS = r"""
+([which, text]) => {
+  const texts = (el) => [...el.options].map(o => o.text);
+  const sels = [...document.querySelectorAll('select')];
+  let el = null;
+  for (const x of sels) {
+    const t = texts(x);
+    if (which === 'ttype') {
+      if (t.includes('public') && t.includes('private')) { el = x; break; }
+    } else if (t.includes('3') && t.includes('10') && t.includes('30') && t.length <= 10) {
+      el = x; break;
+    }
+  }
+  if (!el) return 'no-select';
+  let i = -1;
+  for (let k = 0; k < el.options.length; k++) {
+    if (el.options[k].text === text) { i = k; break; }
+  }
+  if (i < 0) return 'no-option';
+  el.selectedIndex = i;
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return 'ok';
+}
+"""
+
 ROOM_JS = r"""
 (function(){
   var out = {room: null, tables: []};
@@ -218,8 +297,11 @@ class PlayOKSession:
         self.ctx = None
         self.lobby = None
         self.game = None
-        self.table_id = str(cfg.table_id)
+        self.table_id = str(cfg.table_id).lstrip("#")
         self.allow_create = bool(getattr(cfg, "create_table_if_missing", False))
+        # set by the bot for NEW_TABLE mode: create a fresh table at start
+        self.force_create = False
+        self.room_hint = ""
         # Optional callable set by the bot: called while we wait in polling
         # loops so the stall watchdog knows we are still making progress.
         self.keepalive = None
@@ -251,7 +333,11 @@ class PlayOKSession:
         self.ctx.set_default_timeout(6000)
         self._beat()
         self._enter_room()
-        self.open_table(self.table_id, allow_create=self.allow_create)
+        if self.force_create:
+            self.force_create = False
+            self.open_new_table(self.room_hint)
+        else:
+            self.open_table(self.table_id, allow_create=self.allow_create)
 
     def close(self):
         try:
@@ -505,6 +591,48 @@ class PlayOKSession:
             time.sleep(0.3)
         return None
 
+    def open_new_table(self, room: str = "") -> bool:
+        """Create a brand-new table in ``room`` (or the current room) and open it.
+
+        Uses the room page's "new game table" button, so the logged-in
+        account becomes the table's creator/owner: the table settings
+        (time control, rating restriction) stick and the bot can change or
+        restore them itself.
+        """
+        self._beat()
+        end = time.time() + 45
+        info: Dict[str, Any] = {}
+        while time.time() < end:
+            self._beat()
+            info = self.room_info()
+            if info.get("room"):
+                break
+            time.sleep(0.5)
+        if not info.get("room"):
+            log.warning("PlayOK room list is not loaded yet — cannot create a "
+                        "new table. %s", self._page_summary())
+            return False
+        if room and str(info.get("room") or "") != str(room):
+            self._switch_room(room)
+            time.sleep(0.4)
+        new_id = self.create_table()
+        if not new_id:
+            log.warning("could not create a new table (no 'new game table' "
+                        "button found in the room page)")
+            return False
+        self.table_id = new_id
+        end = time.time() + 8
+        while time.time() < end:
+            self._beat()
+            st = self.read_state()
+            if st.get("hasTable") and f"#{new_id}" in (st.get("title") or ""):
+                log.info("new table #%s created — at table: %s", new_id,
+                         st.get("title"))
+                return True
+            time.sleep(0.3)
+        log.info("new table #%s created (page is navigating to it)", new_id)
+        return True
+
     def open_table(self, table_id: str, allow_create: bool = False,
                    quiet: bool = False, attempts: int = 4) -> bool:
         """Open ``table_id`` in its room; optionally create one if missing.
@@ -652,6 +780,28 @@ class PlayOKSession:
         self.game.mouse.click(choice["x"], choice["y"])
         time.sleep(1.2)
         return int(choice["i"]) if choice.get("i") is not None else 0
+
+    # ── table settings (time control & rating restriction) ───────────
+    def read_options(self, table_id: str = "") -> Dict[str, Any]:
+        """Read the table's current settings (tg / ttype) from the page."""
+        try:
+            raw = self.game.evaluate(OPTIONS_READ_JS, str(table_id or "").lstrip("#"))
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            return data or {}
+        except Exception as e:
+            log.debug("read_options failed: %s", str(e)[:120])
+            return {}
+
+    def set_table_option(self, which: str, value: str) -> str:
+        """Change a table setting through the page's own settings panel."""
+        try:
+            res = self.game.evaluate(OPTIONS_SET_JS, [which, value])
+            log.info("table option %s=%s -> %s", which, value, res)
+            return str(res)
+        except Exception as e:
+            log.warning("set table option %s=%s failed: %s", which, value,
+                        str(e)[:120])
+            return "error"
 
     def reload(self) -> bool:
         """Reload the page (fresh WebSocket) and go back to the table."""

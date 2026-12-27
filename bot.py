@@ -196,6 +196,36 @@ def replay_uci_moves(moves: List[str], fen: str) -> bool:
         return False
 
 
+# Allowed values of the PlayOK table settings panel.
+TABLE_TIMES = ("3", "5", "7", "10", "15", "20", "30")
+TABLE_RATINGS = ("public", "1200+", "1350+", "1500+", "1650+", "1800+",
+                 "1950+", "2100+", "private")
+
+
+def normalize_table_time(value: str) -> Optional[str]:
+    """'15' / '15m' / '15 min' -> '15'.  None = not set, '' = invalid."""
+    t = (value or "").strip().lower()
+    if not t:
+        return None
+    t = re.sub(r"\s*(minutes|minute|mins|min|m)$", "", t).strip()
+    return t if t in TABLE_TIMES else ""
+
+
+def normalize_table_rating(value: str) -> Optional[str]:
+    """'1350+' / '1350' / 'public' / 'private' -> panel text.
+
+    None = not set, '' = invalid.
+    """
+    t = (value or "").strip().lower().replace(" ", "")
+    if not t:
+        return None
+    if t in ("any", "all", "none", "rating", "everyone"):
+        return "public"
+    if t.isdigit():
+        t += "+"
+    return t if t in TABLE_RATINGS else ""
+
+
 def parse_clock(clock: str) -> Optional[int]:
     """Parse "10:00" / "0:07" into seconds."""
     try:
@@ -264,6 +294,21 @@ class Bot:
         # table by itself.
         self._table_locked = False
         self._gone_log_at = 0.0
+        # Table settings (time control, rating/visibility restriction).
+        # The bot remembers the settings its table had when it arrived and
+        # restores them if PlayOK resets them (env TABLE_TIME / TABLE_RATING
+        # override the remembered values).
+        self._want_tg = normalize_table_time(cfg.table_time)
+        self._want_ttype = normalize_table_rating(cfg.table_rating)
+        if self._want_tg == "":
+            log.error("TABLE_TIME=%r is invalid (use one of %s) — ignored",
+                      cfg.table_time, ", ".join(TABLE_TIMES))
+            self._want_tg = None
+        if self._want_ttype == "":
+            log.error("TABLE_RATING=%r is invalid (use one of %s) — ignored",
+                      cfg.table_rating, ", ".join(TABLE_RATINGS))
+            self._want_ttype = None
+        self._reset_settings_tracking()
         # Pending move bookkeeping.  A move is attempted once per board
         # position and retried (same position, still our turn) if the clicks
         # did not register — PlayOK sometimes misses clicks on a slow or busy
@@ -356,6 +401,26 @@ class Bot:
             except Exception:
                 pass
 
+    def _reset_settings_tracking(self):
+        self._set_snapshot = None
+        self._set_last = None
+        self._set_warned = None
+        self._set_give_up = set()
+        self._set_wait_rating_since = {}
+        self._set_checked_at = 0.0
+        self._set_apply_at = 0.0
+
+    def _new_table_room(self) -> str:
+        """Room in which NEW_TABLE should create the table."""
+        r = (getattr(self.cfg, "room_id", "") or "").strip().lstrip("#")
+        if r:
+            return r
+        tid = (self.table_id or str(self.cfg.table_id or "")).strip().lstrip("#")
+        try:
+            return str((int(tid) // 100) * 100)
+        except Exception:
+            return ""
+
     def _connect(self):
         self._beat()
         if self.session:
@@ -365,19 +430,34 @@ class Bot:
                 pass
         self._beat()
         self.session = PlayOKSession(self.cfg)
-        # Reconnects must go back to the table we are bound to (which may be
-        # a table PlayOK created at startup), not to the original TABLE_ID.
-        self.session.table_id = self.table_id
+        force_new = bool(self.cfg.new_table and not self._table_locked)
+        if force_new:
+            # NEW_TABLE: open a fresh table ourselves -> the bot is its
+            # creator/owner, so its settings stay under the bot's control.
+            self.session.force_create = True
+            self.session.room_hint = self._new_table_room()
+            self.session.allow_create = True
+        else:
+            # Reconnects must go back to the table we are bound to (which may
+            # be a table PlayOK created at startup), not to the original
+            # TABLE_ID.
+            self.session.table_id = self.table_id
+            if self._table_locked:
+                self._lock_table(self.session)
         self.session.keepalive = self._beat
-        if self._table_locked:
-            self._lock_table(self.session)
         self.session.start()
         new_id = str(self.session.table_id).lstrip("#")
         if new_id != self.table_id:
-            log.warning("table #%s was missing — PlayOK created table #%s "
-                        "instead; staying at #%s for this run",
-                        self.table_id, new_id, new_id)
+            if force_new:
+                log.info("NEW_TABLE: opened new table #%s — the bot owns it, "
+                         "so its time control / rating settings stay as "
+                         "configured", new_id)
+            else:
+                log.warning("table #%s was missing — PlayOK created table #%s "
+                            "instead; staying at #%s for this run",
+                            self.table_id, new_id, new_id)
             self.table_id = new_id
+            self._reset_settings_tracking()
             self._lock_table(self.session)
         self.my_seat = None
         self.my_name = (self.cfg.username or "").strip()
@@ -516,21 +596,31 @@ class Bot:
             now = time.time()
             if now - self.last_open_at > 6:
                 self.last_open_at = now
+                if self.cfg.new_table and not self._table_locked:
+                    # startup creation failed earlier (room not ready?) — retry
+                    if s.open_new_table(self._new_table_room()) and s.table_id:
+                        self.table_id = str(s.table_id).lstrip("#")
+                        log.info("NEW_TABLE: opened new table #%s", self.table_id)
+                        self._reset_settings_tracking()
+                        self._lock_table(s)
+                    self._beat()
+                    return
                 # Only a bot that has not been at its table yet (startup) may
                 # ask PlayOK to create a missing table.  Once bound, the bot
                 # waits for its own table to reappear instead of wandering
                 # off to a freshly created / different table.
                 allow = self.cfg.create_table_if_missing and \
                     (not self._table_locked or not self.cfg.stay_at_table)
-                opened = s.open_table(self.table_id, allow_create=allow,
-                                      quiet=self._table_locked,
-                                      attempts=4 if not self._table_locked else 2)
+                opened = bool(self.table_id) and s.open_table(
+                    self.table_id, allow_create=allow, quiet=self._table_locked,
+                    attempts=4 if not self._table_locked else 2)
                 if opened:
                     if s.table_id != self.table_id:
                         log.warning("table #%s does not exist — now at the "
                                     "new table #%s created in the room",
                                     self.table_id, s.table_id)
                         self.table_id = s.table_id
+                        self._reset_settings_tracking()
                     self._lock_table(s)
                     self._gone_log_at = 0.0
                 elif self._table_locked and self.cfg.stay_at_table \
@@ -558,6 +648,7 @@ class Bot:
             self._need_reload = True
             return
         self._maybe_sit(state, players)
+        self._manage_table_settings()
         if self.my_seat is not None and state.get("start") and self.cfg.auto_start:
             if time.time() - self.last_start_at > 1.5:
                 self.last_start_at = time.time()
@@ -592,6 +683,139 @@ class Bot:
         self.my_color = "w" if _is_white_swatch(pl2[col].get("swatch", "")) else "b"
         log.info("seated at seat #%d as %s (%s)", col + 1, nm,
                  "White" if self.my_color == "w" else "Black")
+
+    # ── table settings (time control, rating/visibility) ─────────────
+    def _own_rating(self, opts: dict) -> Optional[int]:
+        """The bot's own rating as shown in its table's room-list row."""
+        me = (self.cfg.username or "").strip().lower()
+        if not me:
+            return None
+        for p in opts.get("players") or []:
+            nm = (p.get("name") or "").strip().lower()
+            rat = (p.get("rating") or "").strip()
+            if not nm or not rat.isdigit():
+                continue
+            if nm == me or nm.startswith(me) or me in nm:
+                return int(rat)
+        return None
+
+    def _apply_table_option(self, which: str, want: str, cur: dict,
+                            now: float) -> str:
+        if which == "ttype" and want.endswith("+") and want[:-1].isdigit():
+            need = int(want[:-1])
+            mine = self._own_rating(cur)
+            if mine is None:
+                # The room-list row with the bot's rating may take a moment
+                # to appear after sitting — wait for it before setting a
+                # rating restriction.
+                since = self._set_wait_rating_since.setdefault(which, now)
+                if now - since < 20.0:
+                    return "waiting-for-rating"
+                if which not in self._set_give_up:
+                    self._set_give_up.add(which)
+                    log.error("not applying rating restriction %s: could not "
+                              "read the bot's own rating — skipped so PlayOK "
+                              "cannot remove the bot from the table", want)
+                return "skipped"
+            self._set_wait_rating_since.pop(which, None)
+            if mine <= need:
+                # Setting a rating restriction the bot itself does not meet
+                # makes PlayOK remove the bot from the table -> never do it.
+                # (PlayOK's panel labels like "1350+" are rounded down from
+                # the real threshold, so require the rating to be above it.)
+                if which not in self._set_give_up:
+                    self._set_give_up.add(which)
+                    log.error("not applying rating restriction %s: the bot's "
+                              "own rating is %d (below %d) — PlayOK would "
+                              "remove the bot from the table", want, mine, need)
+                return "skipped"
+        self._set_wait_rating_since.pop(which, None)
+        return self.session.set_table_option(which, want)
+
+    def _manage_table_settings(self):
+        """Keep the table's time control / rating restriction as desired.
+
+        The desired values are the env overrides (TABLE_TIME / TABLE_RATING)
+        or, when those are not set, what the table had when the bot arrived.
+        If PlayOK resets the table settings (e.g. the browser that created
+        the table left), they are restored automatically as soon as the bot
+        controls the table (its settings selects are enabled).
+        """
+        now = time.time()
+        if now - self._set_checked_at < 2.0:
+            return
+        self._set_checked_at = now
+        s = self.session
+        try:
+            cur = s.read_options(self.table_id)
+        except Exception:
+            return
+        if not cur or not cur.get("ok"):
+            return
+        tg, tt = cur.get("tg"), cur.get("ttype")
+        if not tg or not tt:
+            return
+        controls = bool(cur.get("tg_enabled") and cur.get("ttype_enabled"))
+        can_apply = controls and self.my_seat is not None
+        row_time = (cur.get("row_time") or "").strip() or None
+
+        if self._set_snapshot is None:
+            self._set_snapshot = {"tg": tg, "ttype": tt}
+            log.info("table settings at our table: time control %s min, "
+                     "rating/visibility %s%s (room list: %s)",
+                     tg, tt, "" if controls else
+                     " [table created by someone else — its browser controls "
+                     "the settings]", row_time or "?")
+        if self._set_last is not None and (tg, tt) != self._set_last:
+            o_tg, o_tt = self._set_last
+            log.warning("table settings changed: time control %s min → %s min, "
+                        "rating/visibility %s → %s (bot controls the table "
+                        "settings: %s)", o_tg, tg, o_tt, tt,
+                        "yes" if controls else "no")
+        self._set_last = (tg, tt)
+
+        want_tg = self._want_tg or self._set_snapshot.get("tg")
+        want_tt = self._want_ttype or self._set_snapshot.get("ttype")
+        need = []
+        if want_tg and tg != want_tg:
+            need.append(("tg", tg, want_tg))
+        if want_tt and tt != want_tt:
+            need.append(("ttype", tt, want_tt))
+        if not need:
+            self._set_warned = None
+            return
+        cur_txt = "time control %s min, rating/visibility %s" % (tg, tt)
+        want_txt = "time control %s min, rating/visibility %s" % (
+            want_tg or tg, want_tt or tt)
+        if not can_apply:
+            key = ("wait", tuple(need), controls)
+            if self._set_warned != key:
+                self._set_warned = key
+                if controls:
+                    log.warning("table settings are %s but should be %s — "
+                                "applying as soon as the bot is seated",
+                                cur_txt, want_txt)
+                else:
+                    log.warning("table settings are %s but should be %s — this "
+                                "table is controlled by its creator (the "
+                                "browser that opened it); the bot restores "
+                                "them automatically once PlayOK gives it "
+                                "control of the table.  To keep settings "
+                                "permanently, either leave the creating "
+                                "browser open or let the bot own the table "
+                                "(NEW_TABLE=true with TABLE_TIME / TABLE_RATING)",
+                                cur_txt, want_txt)
+            return
+        if now - self._set_apply_at < 8.0:
+            return
+        self._set_apply_at = now
+        done = []
+        for which, old, want in need:
+            res = self._apply_table_option(which, want, cur, now)
+            done.append("%s %s→%s (%s)" % (which, old, want, res))
+        log.warning("restoring table settings: %s", ", ".join(done))
+        # verify a moment later (the page re-reads the real values)
+        self._set_checked_at = now - 0.5
 
     # ── chat ─────────────────────────────────────────────────────────
     @staticmethod
@@ -1097,8 +1321,9 @@ def setup_logging(level: str = "INFO"):
 def main():
     cfg = load_config()
     setup_logging(cfg.log_level)
-    if not cfg.table_id:
-        log.error("TABLE_ID is not set (e.g. TABLE_ID=109)")
+    if not cfg.table_id and not (cfg.new_table or cfg.create_table_if_missing):
+        log.error("TABLE_ID is not set (e.g. TABLE_ID=109) — or set "
+                  "NEW_TABLE=true to let the bot create its own table")
         sys.exit(2)
     bot = Bot(cfg)
     try:

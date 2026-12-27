@@ -73,6 +73,12 @@ class Config:
     # missing, and the bot moves there).
     stay_at_table: bool = True
     allow_guest: bool = False
+    # Table settings the bot keeps at its table.  Empty = use whatever the
+    # table had when the bot arrived (remembered and restored if they change).
+    table_time: str = ""             # 3 | 5 | 7 | 10 | 15 | 20 | 30  (minutes)
+    table_rating: str = ""           # public | 1200+ | 1350+ | ... | private
+    new_table: bool = False          # True: bot creates a fresh table (it owns it)
+    room_id: str = ""                # room for NEW_TABLE, e.g. 100 (chiangmai)
     # ── Engine ────────────────────────────────────────────────────────
     engine_path: str = "/app/engine/fairy-stockfish"
     # Downloaded automatically on first run when ENGINE_PATH does not exist.
@@ -128,6 +134,10 @@ def load_config() -> Config:
     cfg.create_table_if_missing = _env_bool("CREATE_TABLE_IF_MISSING", True)
     cfg.stay_at_table = _env_bool("STAY_AT_TABLE", True)
     cfg.allow_guest = _env_bool("ALLOW_GUEST", False)
+    cfg.table_time = _env("TABLE_TIME", "")
+    cfg.table_rating = _env("TABLE_RATING", "")
+    cfg.new_table = _env_bool("NEW_TABLE", False)
+    cfg.room_id = _env("ROOM_ID", "").strip().lstrip("#")
 
     cfg.engine_path = _env("ENGINE_PATH", cfg.engine_path)
     cfg.engine_url = _env("ENGINE_URL", cfg.engine_url)
